@@ -1,0 +1,12 @@
+{
+  "time_reverse": {
+    "subtitle": "Time Reverses",
+    "sounds": [
+      {
+        "name": "animeabilities:time_reverse",
+        "volume": 1.0,
+        "pitch": 1.0
+      }
+    ]
+  }
+}
