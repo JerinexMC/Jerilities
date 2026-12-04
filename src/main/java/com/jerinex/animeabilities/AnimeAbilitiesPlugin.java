@@ -8,10 +8,12 @@ import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.LivingEntity;
@@ -28,57 +30,90 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.util.Vector;
 
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-public class AnimeAbilitiesPlugin extends JavaPlugin implements Listener {
+public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, TabCompleter {
 
-    private static final double RADIUS = 20.0;
-    private static final double RADIUS_SQUARED = RADIUS * RADIUS;
-    private static final int LOOP_DURATION_SECONDS = 25;
+    private static final double REWIND_RADIUS = 20.0;
+    private static final double REWIND_RADIUS_SQ = REWIND_RADIUS * REWIND_RADIUS;
+    private static final double AUDIO_RADIUS_SQ = (REWIND_RADIUS + 14.0) * (REWIND_RADIUS + 14.0);
+    private static final long LOOP_DURATION_SECONDS = 25L;
+    private static final long COOLDOWN_SECONDS = 40L;
 
-    private final Map<UUID, TimeSnapshot> activeLoops = new HashMap<>();
+    private final Map<UUID, TimeAnchor> activeAnchors = new HashMap<>();
+    private final Map<UUID, Long> cooldowns = new HashMap<>();
 
     @Override
     public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
+        if (getCommand("timereverse") != null) {
+            getCommand("timereverse").setTabCompleter(this);
+        }
         startAuraTask();
-        getLogger().info("AnimeAbilities enabled (Time Reversal 20-block radius active).");
+        getLogger().info("AnimeAbilities enabled for Paper 1.21.11.");
     }
 
     @Override
     public void onDisable() {
-        activeLoops.clear();
+        activeAnchors.clear();
+        cooldowns.clear();
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player player)) {
-            sender.sendMessage("Only players can use this command.");
+            sender.sendMessage("Only players can use Time Reverse.");
             return true;
         }
 
-        if (activeLoops.containsKey(player.getUniqueId())) {
-            player.sendMessage("§d§l[TIME REVERSE] §fYour 20-block time anchor is already active!");
+        if (!command.getName().equalsIgnoreCase("timereverse")) {
+            return false;
+        }
+
+        if (args.length > 0 && args[0].equalsIgnoreCase("cancel")) {
+            if (activeAnchors.remove(player.getUniqueId()) != null) {
+                player.sendMessage("§7[TIME REVERSE] Cancelled your active 20-block anchor.");
+            } else {
+                player.sendMessage("§7[TIME REVERSE] You don't have an active anchor.");
+            }
             return true;
         }
 
-        TimeSnapshot snapshot = captureSnapshot(player);
-        activeLoops.put(player.getUniqueId(), snapshot);
+        UUID uuid = player.getUniqueId();
+        if (activeAnchors.containsKey(uuid)) {
+            player.sendMessage("§d§l[TIME REVERSE] §fYour 20-block anchor is already active!");
+            return true;
+        }
 
-        player.sendMessage("§5§l[TIME REVERSE] §dAnchor set! §fIf you die within §e" + LOOP_DURATION_SECONDS + "s§f, the last §e20 blocks §frewind.");
-        player.playSound(org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_SET, 1.0f, 1.2f);
+        long now = System.currentTimeMillis();
+        Long cooldownEnd = cooldowns.get(uuid);
+        if (cooldownEnd != null && now < cooldownEnd) {
+            long remaining = Math.max(1L, (cooldownEnd - now + 999L) / 1000L);
+            player.sendMessage("§c[TIME REVERSE] §fOn cooldown for §e" + remaining + "s§f.");
+            return true;
+        }
+
+        TimeAnchor anchor = createAnchor(player);
+        activeAnchors.put(uuid, anchor);
+        cooldowns.put(uuid, now + (COOLDOWN_SECONDS * 1000L));
+
+        player.sendMessage("§5§l[TIME REVERSE] §d20-block anchor locked! §fDying within §e"
+                + LOOP_DURATION_SECONDS + "s §freverts you and the area.");
+        player.playSound(org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_SET, 1.0f, 1.25f);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
-            TimeSnapshot current = activeLoops.get(player.getUniqueId());
-            if (current == snapshot) {
-                activeLoops.remove(player.getUniqueId());
-                if (player.isOnline()) {
-                    player.sendMessage("§7[TIME REVERSE] Your time anchor faded without triggering.");
+            if (activeAnchors.get(uuid) == anchor) {
+                activeAnchors.remove(uuid);
+                Player online = Bukkit.getPlayer(uuid);
+                if (online != null && online.isOnline()) {
+                    online.sendMessage("§7[TIME REVERSE] Your time anchor expired.");
                 }
             }
         }, LOOP_DURATION_SECONDS * 20L);
@@ -86,24 +121,39 @@ public class AnimeAbilitiesPlugin extends JavaPlugin implements Listener {
         return true;
     }
 
-    private TimeSnapshot captureSnapshot(Player owner) {
-        Location anchor = owner.getLocation().clone();
-        World world = anchor.getWorld();
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (command.getName().equalsIgnoreCase("timereverse") && args.length == 1) {
+            return List.of("cancel");
+        }
+        return List.of();
+    }
 
-        ItemStack[] contents = cloneItemArray(owner.getInventory().getContents());
-        ItemStack[] armor = cloneItemArray(owner.getInventory().getArmorContents());
-        ItemStack offhand = owner.getInventory().getItemInOffHand().clone();
+    private TimeAnchor createAnchor(Player owner) {
+        Location origin = owner.getLocation().clone();
+        World world = origin.getWorld();
 
-        Collection<PotionEffect> effects = owner.getActivePotionEffects().stream()
-                .map(pe -> new PotionEffect(pe.getType(), pe.getDuration(), pe.getAmplifier(), pe.isAmbient(), pe.hasParticles(), pe.hasIcon()))
+        ItemStack[] contents = cloneSlots(owner.getInventory().getContents());
+        ItemStack[] armor = cloneSlots(owner.getInventory().getArmorContents());
+        ItemStack offhand = cloneSingle(owner.getInventory().getItemInOffHand());
+
+        List<PotionEffect> effects = owner.getActivePotionEffects().stream()
+                .map(pe -> new PotionEffect(
+                        pe.getType(),
+                        pe.getDuration(),
+                        pe.getAmplifier(),
+                        pe.isAmbient(),
+                        pe.hasParticles(),
+                        pe.hasIcon()
+                ))
                 .toList();
 
-        Map<UUID, PlayerState> nearbyPlayers = new HashMap<>();
+        Map<UUID, NearbyPlayerState> nearbyStates = new HashMap<>();
         if (world != null) {
             for (Player other : world.getPlayers()) {
                 if (other.getUniqueId().equals(owner.getUniqueId())) continue;
-                if (other.getLocation().distanceSquared(anchor) <= RADIUS_SQUARED) {
-                    nearbyPlayers.put(other.getUniqueId(), new PlayerState(
+                if (other.getLocation().distanceSquared(origin) <= REWIND_RADIUS_SQ) {
+                    nearbyStates.put(other.getUniqueId(), new NearbyPlayerState(
                             other.getLocation().clone(),
                             other.getHealth(),
                             other.getVelocity().clone()
@@ -112,9 +162,9 @@ public class AnimeAbilitiesPlugin extends JavaPlugin implements Listener {
             }
         }
 
-        return new TimeSnapshot(
+        return new TimeAnchor(
                 owner.getUniqueId(),
-                anchor,
+                origin,
                 owner.getHealth(),
                 owner.getFoodLevel(),
                 owner.getSaturation(),
@@ -124,26 +174,26 @@ public class AnimeAbilitiesPlugin extends JavaPlugin implements Listener {
                 armor,
                 offhand,
                 effects,
-                nearbyPlayers
+                nearbyStates
         );
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
-        recordBlockChange(event.getBlock());
+        captureBlockIfInsideAnchor(event.getBlock());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
-        recordBlockChange(event.getBlock());
+        captureBlockIfInsideAnchor(event.getBlock());
     }
 
-    private void recordBlockChange(Block block) {
+    private void captureBlockIfInsideAnchor(Block block) {
         Location loc = block.getLocation();
-        for (TimeSnapshot snapshot : activeLoops.values()) {
-            if (!snapshot.anchor.getWorld().equals(loc.getWorld())) continue;
-            if (loc.distanceSquared(snapshot.anchor) <= RADIUS_SQUARED) {
-                snapshot.changedBlocks.putIfAbsent(loc, block.getBlockData().clone());
+        for (TimeAnchor anchor : activeAnchors.values()) {
+            if (!anchor.origin.getWorld().equals(loc.getWorld())) continue;
+            if (loc.distanceSquared(anchor.origin) <= REWIND_RADIUS_SQ) {
+                anchor.modifiedBlocks.putIfAbsent(loc, block.getBlockData().clone());
             }
         }
     }
@@ -152,130 +202,141 @@ public class AnimeAbilitiesPlugin extends JavaPlugin implements Listener {
     public void onFatalDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
 
-        TimeSnapshot snapshot = activeLoops.get(player.getUniqueId());
-        if (snapshot == null) return;
+        TimeAnchor anchor = activeAnchors.get(player.getUniqueId());
+        if (anchor == null) return;
 
         if (player.getHealth() - event.getFinalDamage() <= 0.0) {
             event.setCancelled(true);
-            activeLoops.remove(player.getUniqueId());
-            executeTimeRewind(player, snapshot);
+            activeAnchors.remove(player.getUniqueId());
+            rewindTime(player, anchor);
         }
     }
 
-    private void executeTimeRewind(Player player, TimeSnapshot snapshot) {
-        World world = snapshot.anchor.getWorld();
+    private void rewindTime(Player player, TimeAnchor anchor) {
+        World world = anchor.origin.getWorld();
         if (world == null) return;
 
-        // 1. Clear dropped items inside 20-block radius to prevent duplication
+        // 1. Remove ground items in the 20-block radius to prevent item duplication
         for (Entity entity : world.getEntities()) {
-            if (entity instanceof Item && entity.getLocation().distanceSquared(snapshot.anchor) <= RADIUS_SQUARED) {
+            if (entity instanceof Item && entity.getLocation().distanceSquared(anchor.origin) <= REWIND_RADIUS_SQ) {
                 entity.remove();
             }
         }
 
-        // 2. Restore blocks modified inside the 20-block radius
-        for (Map.Entry<Location, BlockData> entry : snapshot.changedBlocks.entrySet()) {
-            Block targetBlock = entry.getKey().getBlock();
-            targetBlock.setBlockData(entry.getValue(), false);
+        // 2. Revert blocks broken/placed inside the 20-block radius
+        for (Map.Entry<Location, BlockData> entry : anchor.modifiedBlocks.entrySet()) {
+            entry.getKey().getBlock().setBlockData(entry.getValue(), false);
         }
 
-        // 3. Rewind nearby players inside the 20-block radius
-        for (Map.Entry<UUID, PlayerState> entry : snapshot.nearbyPlayers.entrySet()) {
+        // 3. Rewind other players who were inside the 20-block radius
+        for (Map.Entry<UUID, NearbyPlayerState> entry : anchor.nearbyPlayers.entrySet()) {
             Player other = Bukkit.getPlayer(entry.getKey());
             if (other != null && other.isOnline() && other.getWorld().equals(world)) {
-                PlayerState state = entry.getValue();
+                NearbyPlayerState state = entry.getValue();
                 other.teleport(state.location);
-                double maxHp = getMaxHealth(other);
-                other.setHealth(Math.min(maxHp, Math.max(1.0, state.health)));
                 other.setVelocity(state.velocity);
+                double maxHp = resolveMaxHealth(other);
+                other.setHealth(Math.min(maxHp, Math.max(1.0, state.health)));
                 other.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 25, 0, false, false, false));
-                other.sendMessage("§d§l[TIME REVERSE] §fTime rewound around " + player.getName() + "!");
+                other.sendMessage("§d§l[TIME REVERSE] §fTime rewound around §d" + player.getName() + "§f!");
             }
         }
 
-        // 4. Restore owner state, inventory, armor, health, and position
+        // 4. Restore owner position, stats, potion effects, and inventory
         player.setFireTicks(0);
         player.setFallDistance(0);
-        player.teleport(snapshot.anchor);
+        player.setVelocity(new Vector(0, 0, 0));
+        player.teleport(anchor.origin);
 
-        player.getInventory().setContents(cloneItemArray(snapshot.contents));
-        player.getInventory().setArmorContents(cloneItemArray(snapshot.armor));
-        player.getInventory().setItemInOffHand(snapshot.offhand.clone());
+        player.getInventory().setContents(cloneSlots(anchor.contents));
+        player.getInventory().setArmorContents(cloneSlots(anchor.armor));
+        player.getInventory().setItemInOffHand(cloneSingle(anchor.offhand));
         player.updateInventory();
 
-        double maxHp = getMaxHealth(player);
-        player.setHealth(Math.min(maxHp, Math.max(2.0, snapshot.health)));
-        player.setFoodLevel(snapshot.foodLevel);
-        player.setSaturation(snapshot.saturation);
-        player.setExp(snapshot.exp);
-        player.setLevel(snapshot.level);
+        double maxHp = resolveMaxHealth(player);
+        player.setHealth(Math.min(maxHp, Math.max(2.0, anchor.health)));
+        player.setFoodLevel(anchor.foodLevel);
+        player.setSaturation(anchor.saturation);
+        player.setExp(anchor.exp);
+        player.setLevel(anchor.level);
 
-        for (PotionEffect active : player.getActivePotionEffects()) {
+        for (PotionEffect active : List.copyOf(player.getActivePotionEffects())) {
             player.removePotionEffect(active.getType());
         }
-        for (PotionEffect savedEffect : snapshot.effects) {
-            player.addPotionEffect(savedEffect);
+        for (PotionEffect saved : anchor.effects) {
+            player.addPotionEffect(saved);
         }
 
-        // 5. Play custom resource pack sound + vanilla fallback rewind audio & particles
-        Sound customSound = Sound.sound(Key.key("animeabilities", "time_reverse"), Sound.Source.PLAYER, 1.5f, 1.0f);
+        // 5. Play custom resource pack reverse clock sound + vanilla fallback audio & particles
+        Sound customReverseSound = Sound.sound(
+                Key.key("animeabilities", "time_reverse"),
+                Sound.Source.PLAYER,
+                1.6f,
+                1.0f
+        );
+
         for (Player viewer : world.getPlayers()) {
-            if (viewer.getLocation().distanceSquared(snapshot.anchor) <= (RADIUS + 12) * (RADIUS + 12)) {
-                viewer.playSound(customSound, snapshot.anchor.getX(), snapshot.anchor.getY(), snapshot.anchor.getZ());
+            if (viewer.getLocation().distanceSquared(anchor.origin) <= AUDIO_RADIUS_SQ) {
+                viewer.playSound(customReverseSound, anchor.origin.getX(), anchor.origin.getY(), anchor.origin.getZ());
                 viewer.playSound(org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
                 viewer.playSound(org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
             }
         }
 
-        world.spawnParticle(Particle.REVERSE_PORTAL, snapshot.anchor.clone().add(0, 1, 0), 180, 4.0, 2.0, 4.0, 0.08);
-        world.spawnParticle(Particle.END_ROD, snapshot.anchor.clone().add(0, 1, 0), 60, 2.5, 1.5, 2.5, 0.05);
+        Location burstLoc = anchor.origin.clone().add(0.0, 1.0, 0.0);
+        world.spawnParticle(Particle.REVERSE_PORTAL, burstLoc, 200, 4.5, 2.0, 4.5, 0.08);
+        world.spawnParticle(Particle.END_ROD, burstLoc, 65, 2.5, 1.5, 2.5, 0.05);
 
-        player.sendMessage("§5§l[TIME REVERSE] §dDeath prevented! §fYou and the 20-block zone rewound back in time.");
+        player.sendMessage("§5§l[TIME REVERSE] §dRewound! §fYou and the 20-block zone returned to your anchor.");
     }
 
     @EventHandler
-    public void onQuit(PlayerQuitEvent event) {
-        activeLoops.remove(event.getPlayer().getUniqueId());
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        activeAnchors.remove(event.getPlayer().getUniqueId());
     }
 
     private void startAuraTask() {
         new BukkitRunnable() {
             @Override
             public void run() {
-                Iterator> it = activeLoops.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<UUID, TimeSnapshot> entry = it.next();
+                Iterator> iterator = activeAnchors.entrySet().iterator();
+                while (iterator.hasNext()) {
+                    Map.Entry<UUID, TimeAnchor> entry = iterator.next();
                     Player player = Bukkit.getPlayer(entry.getKey());
                     if (player == null || !player.isOnline()) {
-                        it.remove();
+                        iterator.remove();
                         continue;
                     }
-                    Location loc = player.getLocation().add(0, 1.0, 0);
-                    player.getWorld().spawnParticle(Particle.REVERSE_PORTAL, loc, 8, 0.45, 0.5, 0.45, 0.02);
+                    Location auraLoc = player.getLocation().add(0.0, 1.0, 0.0);
+                    player.getWorld().spawnParticle(Particle.REVERSE_PORTAL, auraLoc, 10, 0.45, 0.5, 0.45, 0.02);
                 }
             }
         }.runTaskTimer(this, 10L, 10L);
     }
 
-    private double getMaxHealth(LivingEntity entity) {
-        var attr = entity.getAttribute(Attribute.MAX_HEALTH);
+    private double resolveMaxHealth(LivingEntity entity) {
+        AttributeInstance attr = entity.getAttribute(Attribute.MAX_HEALTH);
         return attr != null ? attr.getValue() : 20.0;
     }
 
-    private ItemStack[] cloneItemArray(ItemStack[] original) {
-        ItemStack[] copy = new ItemStack[original.length];
-        for (int i = 0; i < original.length; i++) {
-            copy[i] = original[i] != null ? original[i].clone() : new ItemStack(Material.AIR);
+    private ItemStack[] cloneSlots(ItemStack[] slots) {
+        ItemStack[] copy = new ItemStack[slots.length];
+        for (int i = 0; i < slots.length; i++) {
+            copy[i] = cloneSingle(slots[i]);
         }
         return copy;
     }
 
-    private record PlayerState(Location location, double health, org.bukkit.util.Vector velocity) {
+    private ItemStack cloneSingle(ItemStack item) {
+        return item != null ? item.clone() : new ItemStack(Material.AIR);
     }
 
-    private static class TimeSnapshot {
+    private record NearbyPlayerState(Location location, double health, Vector velocity) {
+    }
+
+    private static final class TimeAnchor {
         final UUID ownerId;
-        final Location anchor;
+        final Location origin;
         final double health;
         final int foodLevel;
         final float saturation;
@@ -284,15 +345,15 @@ public class AnimeAbilitiesPlugin extends JavaPlugin implements Listener {
         final ItemStack[] contents;
         final ItemStack[] armor;
         final ItemStack offhand;
-        final Collection<PotionEffect> effects;
-        final Map<UUID, PlayerState> nearbyPlayers;
-        final Map<Location, BlockData> changedBlocks = new HashMap<>();
+        final List<PotionEffect> effects;
+        final Map<UUID, NearbyPlayerState> nearbyPlayers;
+        final Map<Location, BlockData> modifiedBlocks = new HashMap<>();
 
-        TimeSnapshot(UUID ownerId, Location anchor, double health, int foodLevel, float saturation,
-                     float exp, int level, ItemStack[] contents, ItemStack[] armor, ItemStack offhand,
-                     Collection<PotionEffect> effects, Map<UUID, PlayerState> nearbyPlayers) {
+        TimeAnchor(UUID ownerId, Location origin, double health, int foodLevel, float saturation,
+                   float exp, int level, ItemStack[] contents, ItemStack[] armor, ItemStack offhand,
+                   List<PotionEffect> effects, Map<UUID, NearbyPlayerState> nearbyPlayers) {
             this.ownerId = ownerId;
-            this.anchor = anchor;
+            this.origin = origin;
             this.health = health;
             this.foodLevel = foodLevel;
             this.saturation = saturation;
