@@ -1,0 +1,10 @@
+name: AnimeAbilities
+version: 1.0.0
+main: com.jerinex.animeabilities.AnimeAbilitiesPlugin
+api-version: '1.21'
+author: Jerinex
+commands:
+  timereverse:
+    description: Activate a 20-block Time Reversal anchor that rewinds on death.
+    aliases: [tr]
+    usage: /timereverse
