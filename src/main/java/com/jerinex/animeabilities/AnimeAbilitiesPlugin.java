@@ -33,7 +33,6 @@ import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.util.Vector;
 
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -298,17 +297,15 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         new BukkitRunnable() {
             @Override
             public void run() {
-                Iterator> iterator = activeAnchors.entrySet().iterator();
-                while (iterator.hasNext()) {
-                    Map.Entry<UUID, TimeAnchor> entry = iterator.next();
+                activeAnchors.entrySet().removeIf(entry -> {
                     Player player = Bukkit.getPlayer(entry.getKey());
                     if (player == null || !player.isOnline()) {
-                        iterator.remove();
-                        continue;
+                        return true;
                     }
                     Location auraLoc = player.getLocation().add(0.0, 1.0, 0.0);
                     player.getWorld().spawnParticle(Particle.REVERSE_PORTAL, auraLoc, 10, 0.45, 0.5, 0.45, 0.02);
-                }
+                    return false;
+                });
             }
         }.runTaskTimer(this, 10L, 10L);
     }
