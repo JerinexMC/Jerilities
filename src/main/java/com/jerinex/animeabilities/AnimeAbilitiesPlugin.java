@@ -32,7 +32,6 @@ import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.util.Vector;
 
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -106,7 +105,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
         player.sendMessage("§5§l[TIME REVERSE] §d20-block anchor locked! §fDying within §e"
                 + LOOP_DURATION_SECONDS + "s §freverts you and the area.");
-        player.playSound(org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_SET, 1.0f, 1.25f);
+        player.playSound(player.getLocation(), org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.0f, 1.25f);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (activeAnchors.get(uuid) == anchor) {
@@ -278,8 +277,8 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         for (Player viewer : world.getPlayers()) {
             if (viewer.getLocation().distanceSquared(anchor.origin) <= AUDIO_RADIUS_SQ) {
                 viewer.playSound(customReverseSound, anchor.origin.getX(), anchor.origin.getY(), anchor.origin.getZ());
-                viewer.playSound(org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
-                viewer.playSound(org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
+                viewer.playSound(anchor.origin, org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
+                viewer.playSound(anchor.origin, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
             }
         }
 
