@@ -36,7 +36,6 @@ import org.bukkit.event.entity.ProjectileHitEvent;
 import org.bukkit.event.player.PlayerChatEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -66,11 +65,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     private static final double BOOGIE_MAX_DISTANCE = 15.0;
     private static final double BOOGIE_MAX_DISTANCE_SQ = BOOGIE_MAX_DISTANCE * BOOGIE_MAX_DISTANCE;
 
-    private static final double SHRINE_RADIUS = 15.0;
-    private static final double SHRINE_RADIUS_SQ = SHRINE_RADIUS * SHRINE_RADIUS;
-    private static final int SHRINE_DURATION_TICKS = 240; // 12 seconds
-    private static final double SHRINE_SLASH_DAMAGE = 3.0;
-
     private static final int BAL_ORB_COUNT = 10;
     private static final int BAL_BARRAGE_TICKS = 200; // 10 seconds
     private static final double BAL_HIT_DAMAGE = 0.5;
@@ -93,7 +87,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         Bukkit.getPluginManager().registerEvents(this, this);
         registerTabCompleter("timereverse");
         registerTabCompleter("boogiewoogie");
-        registerTabCompleter("shrine");
         registerTabCompleter("forcechat");
         registerTabCompleter("forcecmd");
         registerTabCompleter("forcegen");
@@ -152,17 +145,9 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot kit give lsmp all"), delay);
         delay += 8L;
 
-        for (String botName : botNames) {
-            Bukkit.getScheduler().runTaskLater(this, () -> {
-                Player botPlayer = Bukkit.getPlayerExact(botName);
-                if (botPlayer != null && botPlayer.isOnline() && summoner.isOnline()) {
-                    botPlayer.teleport(summoner.getLocation());
-                } else {
-                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tp " + botName + " " + summoner.getName());
-                }
-            }, delay);
-            delay += 4L;
-        }
+        Bukkit.getScheduler().runTaskLater(this, () ->
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot tp all " + summoner.getName()), delay);
+        delay += 8L;
 
         Bukkit.getScheduler().runTaskLater(this, () ->
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot faction join bot all"), delay);
@@ -213,8 +198,8 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                 fb.setGravity(false);
                 fb.setDirection(new Vector(0, 0, 0));
                 fb.setVelocity(new Vector(0, 0, 0));
-                fb.setYield(2.0f);
-                fb.setIsIncendiary(true);
+                fb.setYield(0.0f);
+                fb.setIsIncendiary(false);
                 fb.setInvulnerable(true);
                 fb.getPersistentDataContainer().set(balFireballKey, PersistentDataType.STRING, uuid.toString());
             });
@@ -311,24 +296,23 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }.runTaskTimer(this, 1L, 1L);
     }
 
-    @EventHandler(priority = EventPriority.NORMAL)
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onRightClickBarrage(PlayerInteractEvent event) {
-        if (event.getHand() != EquipmentSlot.HAND) return;
         Action action = event.getAction();
         if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) return;
 
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
-        List<LargeFireball> haloOrbs = activeBalHalos.remove(uuid);
+        List<LargeFireball> haloOrbs = activeBalHalos.get(uuid);
         if (haloOrbs == null || haloOrbs.isEmpty()) {
             return;
         }
 
-        event.setCancelled(true);
-        launchBalBarrage(player, haloOrbs);
+        clearBalHalo(uuid);
+        Bukkit.getScheduler().runTask(this, () -> launchBalBarrage(player));
     }
 
-    private void launchBalBarrage(Player player, List<LargeFireball> haloOrbs) {
+    private void launchBalBarrage(Player player) {
         UUID uuid = player.getUniqueId();
         BukkitRunnable previous = activeBalBarrages.remove(uuid);
         if (previous != null) {
@@ -336,67 +320,54 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }
 
         World world = player.getWorld();
-        world.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_ENDER_DRAGON_GROWL, 1.3f, 0.75f);
-        world.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_WITHER_SHOOT, 1.4f, 0.6f);
+        world.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_ENDER_DRAGON_GROWL, 1.4f, 0.7f);
+        world.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_WITHER_SHOOT, 1.5f, 0.55f);
         player.sendMessage("§4§l[BAL] §c10s Fireball Barrage unleashed!");
 
         BukkitRunnable barrageTask = new BukkitRunnable() {
             int ticks = 0;
-            int haloIndex = 0;
 
             @Override
             public void run() {
                 if (ticks >= BAL_BARRAGE_TICKS || !player.isOnline() || player.isDead()) {
-                    while (haloIndex < haloOrbs.size()) {
-                        LargeFireball leftover = haloOrbs.get(haloIndex++);
-                        if (leftover != null && leftover.isValid()) {
-                            leftover.remove();
-                        }
-                    }
                     activeBalBarrages.remove(uuid);
                     cancel();
                     return;
                 }
 
                 World currentWorld = player.getWorld();
-                Vector aimDir = player.getEyeLocation().getDirection().normalize();
+                Location eyeLoc = player.getEyeLocation();
+                Vector aimDir = eyeLoc.getDirection().normalize();
 
-                Vector spread = new Vector(
-                        (Math.random() - 0.5) * 0.16,
-                        (Math.random() - 0.5) * 0.12,
-                        (Math.random() - 0.5) * 0.16
-                );
-                Vector shotDir = aimDir.clone().add(spread).normalize();
+                // Fire a volley of griefing fireballs each tick step
+                for (int i = 0; i < 3; i++) {
+                    Vector spread = new Vector(
+                            (Math.random() - 0.5) * 0.22,
+                            (Math.random() - 0.5) * 0.16,
+                            (Math.random() - 0.5) * 0.22
+                    );
+                    Vector shotDir = aimDir.clone().add(spread).normalize();
+                    Location spawnLoc = eyeLoc.clone()
+                            .add(shotDir.clone().multiply(1.5))
+                            .add((Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.9, (Math.random() - 0.5) * 1.4);
 
-                LargeFireball projectile = null;
-                while (haloIndex < haloOrbs.size()) {
-                    LargeFireball candidate = haloOrbs.get(haloIndex++);
-                    if (candidate != null && candidate.isValid() && candidate.getWorld().equals(currentWorld)) {
-                        projectile = candidate;
-                        break;
-                    }
-                }
-
-                if (projectile == null) {
-                    Location spawnLoc = player.getEyeLocation().clone().add(aimDir.clone().multiply(1.4));
-                    projectile = currentWorld.spawn(spawnLoc, LargeFireball.class, fb -> {
+                    currentWorld.spawn(spawnLoc, LargeFireball.class, fb -> {
                         fb.setShooter(player);
+                        fb.setGravity(false);
                         fb.setYield(2.0f);
                         fb.setIsIncendiary(true);
+                        fb.setDirection(shotDir);
+                        fb.setVelocity(shotDir.clone().multiply(2.2));
                         fb.getPersistentDataContainer().set(balFireballKey, PersistentDataType.STRING, uuid.toString());
                     });
+
+                    currentWorld.spawnParticle(Particle.FLAME, spawnLoc, 8, 0.2, 0.2, 0.2, 0.04);
+                    currentWorld.spawnParticle(Particle.LARGE_SMOKE, spawnLoc, 4, 0.15, 0.15, 0.15, 0.02);
                 }
 
-                projectile.setInvulnerable(false);
-                projectile.setGravity(false);
-                projectile.setDirection(shotDir);
-                projectile.setVelocity(shotDir.clone().multiply(2.1));
-
-                currentWorld.spawnParticle(Particle.FLAME, projectile.getLocation(), 8, 0.2, 0.2, 0.2, 0.04);
-                currentWorld.spawnParticle(Particle.LARGE_SMOKE, projectile.getLocation(), 4, 0.15, 0.15, 0.15, 0.02);
-                currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_GHAST_SHOOT, 1.1f, 0.7f + (float) (Math.random() * 0.35));
+                currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_GHAST_SHOOT, 1.2f, 0.65f + (float) (Math.random() * 0.35));
                 if (ticks % 8 == 0) {
-                    currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_BLAZE_SHOOT, 1.2f, 0.6f);
+                    currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_BLAZE_SHOOT, 1.3f, 0.55f);
                 }
 
                 ticks += 4;
@@ -534,7 +505,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     }
 
     // =========================================================================
-    // BOOGIE WOOGIE ("A" / "a") & MALEVOLENT SHRINE ("SHRINE" / "/shrine")
+    // BOOGIE WOOGIE ("A" / "a")
     // =========================================================================
 
     private void triggerBoogieWoogieSwap(Player user) {
@@ -591,65 +562,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         world.spawnParticle(Particle.PORTAL, targetLoc.clone().add(0, 1, 0), 40, 0.5, 0.8, 0.5, 0.06);
         world.spawnParticle(Particle.END_ROD, userLoc.clone().add(0, 1, 0), 18, 0.4, 0.6, 0.4, 0.03);
         world.spawnParticle(Particle.END_ROD, targetLoc.clone().add(0, 1, 0), 18, 0.4, 0.6, 0.4, 0.03);
-    }
-
-    private void startMalevolentShrine(Player caster) {
-        Location center = caster.getLocation().clone();
-        World world = center.getWorld();
-        if (world == null) return;
-
-        caster.sendMessage("§4Malevolent Shrine unleashed.");
-
-        Sound shrineSound = Sound.sound(
-                Key.key("animeabilities", "shrine"),
-                Sound.Source.PLAYER,
-                1.6f,
-                1.0f
-        );
-
-        for (Player viewer : world.getPlayers()) {
-            if (viewer.getLocation().distanceSquared(center) <= 1024.0) {
-                viewer.playSound(shrineSound, center.getX(), center.getY(), center.getZ());
-                viewer.playSound(center, org.bukkit.Sound.ENTITY_WARDEN_ROAR, 1.1f, 0.7f);
-            }
-        }
-
-        Particle.DustOptions crimsonDust = new Particle.DustOptions(Color.fromRGB(165, 10, 20), 1.4f);
-
-        new BukkitRunnable() {
-            int ticks = 0;
-
-            @Override
-            public void run() {
-                if (ticks >= SHRINE_DURATION_TICKS || !caster.isOnline()) {
-                    cancel();
-                    return;
-                }
-
-                for (int i = 0; i < 36; i++) {
-                    double angle = (2.0 * Math.PI * i) / 36.0 + (ticks * 0.05);
-                    double x = center.getX() + Math.cos(angle) * SHRINE_RADIUS;
-                    double z = center.getZ() + Math.sin(angle) * SHRINE_RADIUS;
-                    world.spawnParticle(Particle.DUST, new Location(world, x, center.getY() + 0.3, z), 1, 0, 0, 0, 0, crimsonDust);
-                }
-
-                if (ticks % 10 == 0) {
-                    for (LivingEntity entity : world.getLivingEntities()) {
-                        if (entity.getUniqueId().equals(caster.getUniqueId())) continue;
-                        if (entity.getLocation().distanceSquared(center) <= SHRINE_RADIUS_SQ) {
-                            Location slashLoc = entity.getLocation().add(0, 1.0, 0);
-                            world.spawnParticle(Particle.SWEEP_ATTACK, slashLoc, 3, 0.6, 0.5, 0.6, 0.0);
-                            world.spawnParticle(Particle.DUST, slashLoc, 10, 0.5, 0.6, 0.5, 0.02, crimsonDust);
-                            entity.damage(SHRINE_SLASH_DAMAGE, caster);
-                            entity.setNoDamageTicks(0);
-                        }
-                    }
-                    world.playSound(center, org.bukkit.Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1.2f, 0.9f);
-                }
-
-                ticks += 5;
-            }
-        }.runTaskTimer(this, 0L, 5L);
     }
 
     // =========================================================================
@@ -709,15 +621,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             }
             event.setCancelled(true);
             Bukkit.getScheduler().runTask(this, () -> activateGenjutsuFor(player));
-            return;
-        }
-
-        if (msg.equalsIgnoreCase("SHRINE")) {
-            if (!player.isOp()) {
-                return;
-            }
-            event.setCancelled(true);
-            Bukkit.getScheduler().runTask(this, () -> startMalevolentShrine(player));
         }
     }
 
@@ -741,19 +644,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             }
             boogieTargets.put(player.getUniqueId(), target.getUniqueId());
             player.sendMessage("§dBoogie Woogie target set to §f" + target.getName() + " §d(type A within 15 blocks).");
-            return true;
-        }
-
-        if (cmd.equals("shrine")) {
-            if (!(sender instanceof Player player)) {
-                sender.sendMessage("Only players can use /shrine.");
-                return true;
-            }
-            if (!hasAdminAccess(player)) {
-                player.sendMessage("§cOP required.");
-                return true;
-            }
-            startMalevolentShrine(player);
             return true;
         }
 
