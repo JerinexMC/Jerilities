@@ -7,4 +7,16 @@ commands:
   timereverse:
     description: Activate a 20-block Time Reversal anchor that rewinds on death.
     aliases: [tr]
-    usage: /timereverse
+    usage: /timereverse [cancel]
+  forcechat:
+    description: Force a player or bot to actually send a chat message.
+    permission: animeabilities.admin
+    usage: /forcechat <player> <message>
+  forcecmd:
+    description: Force a player or bot to run a command.
+    permission: animeabilities.admin
+    usage: /forcecmd <player> <command>
+  forcegen:
+    description: Force-activate Genjutsu on a target player or bot.
+    permission: animeabilities.admin
+    usage: /forcegen <player>
