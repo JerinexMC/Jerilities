@@ -1,11 +1,11 @@
 package com.jerinex.animeabilities;
 
-import net.kyori.adventure.key.Key;
-import net.kyori.adventure.sound.Sound;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
+import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -23,15 +23,20 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.player.PlayerChatEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.util.Vector;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,12 +46,14 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
     private static final double REWIND_RADIUS = 20.0;
     private static final double REWIND_RADIUS_SQ = REWIND_RADIUS * REWIND_RADIUS;
-    private static final double AUDIO_RADIUS_SQ = (REWIND_RADIUS + 14.0) * (REWIND_RADIUS + 14.0);
     private static final long LOOP_DURATION_SECONDS = 25L;
     private static final long COOLDOWN_SECONDS = 40L;
+    private static final long GENJUTSU_DURATION_SECONDS = 30L;
 
     private final Map<UUID, TimeAnchor> activeAnchors = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
+    private final Map<UUID, GenjutsuState> activeGenjutsu = new HashMap<>();
+    private final NamespacedKey ghostItemKey = new NamespacedKey(this, "genjutsu_ghost_item");
 
     @Override
     public void onEnable() {
@@ -55,13 +62,47 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             getCommand("timereverse").setTabCompleter(this);
         }
         startAuraTask();
-        getLogger().info("AnimeAbilities enabled for Paper 1.21.11.");
+        getLogger().info("AnimeAbilities enabled for Paper 1.21.11 (Time Reverse + OP Genjutsu).");
     }
 
     @Override
     public void onDisable() {
         activeAnchors.clear();
         cooldowns.clear();
+        activeGenjutsu.clear();
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPlayerChat(PlayerChatEvent event) {
+        if (!event.getMessage().trim().equalsIgnoreCase("GEN")) {
+            return;
+        }
+
+        Player player = event.getPlayer();
+        if (!player.isOp()) {
+            return;
+        }
+
+        event.setCancelled(true);
+
+        UUID uuid = player.getUniqueId();
+        GenjutsuState state = new GenjutsuState(uuid, player.getLocation().clone(), player.getHealth());
+        activeGenjutsu.put(uuid, state);
+
+        player.sendMessage("§5§l[GENJUTSU] §dIllusion active for §e" + GENJUTSU_DURATION_SECONDS + "s§d! §fFatal hits spawn ghost drops and warp you behind your slayer.");
+        player.playSound(player.getLocation(), Sound.ENTITY_ILLUSIONER_CAST_SPELL, 1.3f, 0.85f);
+        player.playSound(player.getLocation(), Sound.ENTITY_PHANTOM_AMBIENT, 1.0f, 0.7f);
+        player.getWorld().spawnParticle(Particle.WITCH, player.getLocation().add(0, 1.0, 0), 45, 0.7, 1.0, 0.7, 0.05);
+
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (activeGenjutsu.get(uuid) == state) {
+                activeGenjutsu.remove(uuid);
+                Player online = Bukkit.getPlayer(uuid);
+                if (online != null && online.isOnline()) {
+                    online.sendMessage("§7[GENJUTSU] Your illusion faded.");
+                }
+            }
+        }, GENJUTSU_DURATION_SECONDS * 20L);
     }
 
     @Override
@@ -104,7 +145,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
         player.sendMessage("§5§l[TIME REVERSE] §d20-block anchor locked! §fDying within §e"
                 + LOOP_DURATION_SECONDS + "s §freverts you and the area.");
-        player.playSound(player.getLocation(), org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.0f, 1.25f);
+        player.playSound(player.getLocation(), Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.0f, 1.25f);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (activeAnchors.get(uuid) == anchor) {
@@ -197,17 +238,145 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPickupGhostItem(EntityPickupItemEvent event) {
+        if (event.getItem().getPersistentDataContainer().has(ghostItemKey, PersistentDataType.BYTE)) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onFatalDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
 
-        TimeAnchor anchor = activeAnchors.get(player.getUniqueId());
-        if (anchor == null) return;
+        if (player.getHealth() - event.getFinalDamage() > 0.0) {
+            return;
+        }
 
-        if (player.getHealth() - event.getFinalDamage() <= 0.0) {
+        UUID uuid = player.getUniqueId();
+
+        // 1. Check Genjutsu fake-death + ghost drop + behind-slayer teleport
+        GenjutsuState genjutsu = activeGenjutsu.get(uuid);
+        if (genjutsu != null) {
             event.setCancelled(true);
-            activeAnchors.remove(player.getUniqueId());
+            activeGenjutsu.remove(uuid);
+            triggerGenjutsuCounter(player, event);
+            return;
+        }
+
+        // 2. Otherwise check 20-block Time Reverse anchor
+        TimeAnchor anchor = activeAnchors.get(uuid);
+        if (anchor != null) {
+            event.setCancelled(true);
+            activeAnchors.remove(uuid);
             rewindTime(player, anchor);
         }
+    }
+
+    private void triggerGenjutsuCounter(Player player, EntityDamageEvent damageEvent) {
+        Location deathSpot = player.getLocation().clone();
+        World world = deathSpot.getWorld();
+        if (world == null) return;
+
+        // Spawn visual ghost drops that cannot be picked up (real inventory stays safely on player)
+        List<Item> ghostDrops = spawnGhostDrops(player, deathSpot);
+
+        // Find who delivered the fatal strike, if an entity caused it
+        LivingEntity attacker = null;
+        if (damageEvent instanceof EntityDamageByEntityEvent byEntity) {
+            Entity damager = byEntity.getDamager();
+            if (damager instanceof LivingEntity living) {
+                attacker = living;
+            } else if (damager instanceof org.bukkit.entity.Projectile proj && proj.getShooter() instanceof LivingEntity shooter) {
+                attacker = shooter;
+            }
+        }
+
+        Location warpTarget;
+        if (attacker != null && attacker.getWorld().equals(world)) {
+            Vector behind = attacker.getLocation().getDirection().clone();
+            behind.setY(0);
+            if (behind.lengthSquared() < 0.0001) {
+                behind = new Vector(0, 0, -1);
+            } else {
+                behind.normalize();
+            }
+            warpTarget = attacker.getLocation().clone().subtract(behind.multiply(1.5));
+            warpTarget.setY(attacker.getLocation().getY());
+            Vector toAttacker = attacker.getLocation().toVector().subtract(warpTarget.toVector());
+            warpTarget.setDirection(toAttacker);
+
+            if (attacker instanceof Player killerPlayer) {
+                killerPlayer.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 25, 0, false, false, false));
+                killerPlayer.sendMessage("§5§l[GENJUTSU] §d" + player.getName() + " §fvanished in an illusion behind you!");
+            }
+        } else {
+            warpTarget = genjutsuFallbackLocation(player);
+        }
+
+        // Keep full inventory, armor, and offhand shield/items intact on the player
+        player.setFireTicks(0);
+        player.setFallDistance(0);
+        player.setVelocity(new Vector(0, 0, 0));
+        double maxHp = resolveMaxHealth(player);
+        player.setHealth(Math.min(maxHp, Math.max(10.0, maxHp * 0.75)));
+        player.updateInventory();
+
+        world.spawnParticle(Particle.SMOKE, deathSpot.clone().add(0, 1, 0), 50, 0.6, 0.8, 0.6, 0.04);
+        world.playSound(deathSpot, Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
+
+        player.teleport(warpTarget);
+        world.spawnParticle(Particle.PORTAL, warpTarget.clone().add(0, 1, 0), 65, 0.6, 1.0, 0.6, 0.08);
+        player.playSound(warpTarget, Sound.ENTITY_ENDERMAN_TELEPORT, 1.2f, 0.8f);
+        player.sendMessage("§5§l[GENJUTSU] §dDeath faked! §fGhost drops left behind while you warped in with full gear.");
+
+        // Remove ghost items after 4 seconds
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            for (Item ghost : ghostDrops) {
+                if (ghost.isValid()) {
+                    ghost.remove();
+                }
+            }
+        }, 80L);
+    }
+
+    private Location genjutsuFallbackLocation(Player player) {
+        GenjutsuState state = activeGenjutsu.get(player.getUniqueId());
+        if (state != null && state.origin.getWorld() != null && state.origin.getWorld().equals(player.getWorld())) {
+            return state.origin.clone();
+        }
+        return player.getLocation().clone();
+    }
+
+    private List<Item> spawnGhostDrops(Player player, Location spot) {
+        List<Item> spawned = new ArrayList<>();
+        World world = spot.getWorld();
+        if (world == null) return spawned;
+
+        List<ItemStack> sampleItems = new ArrayList<>();
+        for (ItemStack armorPiece : player.getInventory().getArmorContents()) {
+            if (armorPiece != null && armorPiece.getType() != Material.AIR) {
+                sampleItems.add(armorPiece.clone());
+            }
+        }
+        ItemStack offhand = player.getInventory().getItemInOffHand();
+        if (offhand != null && offhand.getType() != Material.AIR) {
+            sampleItems.add(offhand.clone());
+        }
+        for (ItemStack item : player.getInventory().getContents()) {
+            if (item != null && item.getType() != Material.AIR && sampleItems.size() < 12) {
+                sampleItems.add(item.clone());
+            }
+        }
+
+        for (ItemStack stack : sampleItems) {
+            Item ghost = world.dropItemNaturally(spot.clone().add(0, 0.4, 0), stack);
+            ghost.setCanPlayerPickup(false);
+            ghost.setCanMobPickup(false);
+            ghost.setPickupDelay(Short.MAX_VALUE);
+            ghost.getPersistentDataContainer().set(ghostItemKey, PersistentDataType.BYTE, (byte) 1);
+            spawned.add(ghost);
+        }
+        return spawned;
     }
 
     private void rewindTime(Player player, TimeAnchor anchor) {
@@ -265,19 +434,11 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             player.addPotionEffect(saved);
         }
 
-        // 5. Play custom resource pack reverse clock sound + vanilla fallback audio & particles
-        Sound customReverseSound = Sound.sound(
-                Key.key("animeabilities", "time_reverse"),
-                Sound.Source.PLAYER,
-                1.6f,
-                1.0f
-        );
-
+        // 5. Play vanilla rewind audio + particles
         for (Player viewer : world.getPlayers()) {
-            if (viewer.getLocation().distanceSquared(anchor.origin) <= AUDIO_RADIUS_SQ) {
-                viewer.playSound(customReverseSound, anchor.origin.getX(), anchor.origin.getY(), anchor.origin.getZ());
-                viewer.playSound(anchor.origin, org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
-                viewer.playSound(anchor.origin, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
+            if (viewer.getLocation().distanceSquared(anchor.origin) <= (REWIND_RADIUS + 14.0) * (REWIND_RADIUS + 14.0)) {
+                viewer.playSound(anchor.origin, Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
+                viewer.playSound(anchor.origin, Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
             }
         }
 
@@ -290,7 +451,9 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
-        activeAnchors.remove(event.getPlayer().getUniqueId());
+        UUID uuid = event.getPlayer().getUniqueId();
+        activeAnchors.remove(uuid);
+        activeGenjutsu.remove(uuid);
     }
 
     private void startAuraTask() {
@@ -304,6 +467,16 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     }
                     Location auraLoc = player.getLocation().add(0.0, 1.0, 0.0);
                     player.getWorld().spawnParticle(Particle.REVERSE_PORTAL, auraLoc, 10, 0.45, 0.5, 0.45, 0.02);
+                    return false;
+                });
+
+                activeGenjutsu.entrySet().removeIf(entry -> {
+                    Player player = Bukkit.getPlayer(entry.getKey());
+                    if (player == null || !player.isOnline()) {
+                        return true;
+                    }
+                    Location auraLoc = player.getLocation().add(0.0, 1.0, 0.0);
+                    player.getWorld().spawnParticle(Particle.WITCH, auraLoc, 6, 0.45, 0.5, 0.45, 0.02);
                     return false;
                 });
             }
@@ -325,6 +498,9 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
     private ItemStack cloneSingle(ItemStack item) {
         return item != null ? item.clone() : new ItemStack(Material.AIR);
+    }
+
+    private record GenjutsuState(UUID ownerId, Location origin, double initialHealth) {
     }
 
     private record NearbyPlayerState(Location location, double health, Vector velocity) {
