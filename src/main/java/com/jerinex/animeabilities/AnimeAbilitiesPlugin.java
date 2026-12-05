@@ -1,11 +1,13 @@
 package com.jerinex.animeabilities;
 
+import net.kyori.adventure.key.Key;
+import net.kyori.adventure.sound.Sound;
 import org.bukkit.Bukkit;
+import org.bukkit.Color;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
-import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -50,21 +52,33 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     private static final double REWIND_RADIUS_SQ = REWIND_RADIUS * REWIND_RADIUS;
     private static final long LOOP_DURATION_SECONDS = 25L;
     private static final long COOLDOWN_SECONDS = 40L;
+
     private static final long GENJUTSU_DURATION_SECONDS = 30L;
     private static final double SKY_HEIGHT_OFFSET = 45.0;
     private static final long SKY_HOLD_TICKS = 100L; // 5 seconds
     private static final double BEHIND_ENEMY_DISTANCE = 10.0;
 
+    private static final double BOOGIE_MAX_DISTANCE = 15.0;
+    private static final double BOOGIE_MAX_DISTANCE_SQ = BOOGIE_MAX_DISTANCE * BOOGIE_MAX_DISTANCE;
+
+    private static final double SHRINE_RADIUS = 15.0;
+    private static final double SHRINE_RADIUS_SQ = SHRINE_RADIUS * SHRINE_RADIUS;
+    private static final int SHRINE_DURATION_TICKS = 240; // 12 seconds
+    private static final double SHRINE_SLASH_DAMAGE = 3.0;
+
     private final Map<UUID, TimeAnchor> activeAnchors = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<UUID, GenjutsuState> activeGenjutsu = new HashMap<>();
     private final Map<UUID, BukkitRunnable> activeSkyHolds = new HashMap<>();
+    private final Map<UUID, UUID> boogieTargets = new HashMap<>();
     private final NamespacedKey ghostItemKey = new NamespacedKey(this, "genjutsu_ghost_item");
 
     @Override
     public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
         registerTabCompleter("timereverse");
+        registerTabCompleter("boogiewoogie");
+        registerTabCompleter("shrine");
         registerTabCompleter("forcechat");
         registerTabCompleter("forcecmd");
         registerTabCompleter("forcegen");
@@ -83,6 +97,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         activeAnchors.clear();
         cooldowns.clear();
         activeGenjutsu.clear();
+        boogieTargets.clear();
         for (BukkitRunnable task : activeSkyHolds.values()) {
             task.cancel();
         }
@@ -94,45 +109,204 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         GenjutsuState state = new GenjutsuState(uuid, player.getLocation().clone());
         activeGenjutsu.put(uuid, state);
 
-        player.sendMessage("§5§l[GENJUTSU] §dIllusion active for §e" + GENJUTSU_DURATION_SECONDS
-                + "s§d! §fFatal hits spawn ghost items, lift you to the sky for §e5s§f, then drop you §e10 blocks §fbehind your killer.");
-        player.playSound(player.getLocation(), Sound.ENTITY_ILLUSIONER_CAST_SPELL, 1.3f, 0.85f);
-        player.playSound(player.getLocation(), Sound.ENTITY_PHANTOM_AMBIENT, 1.0f, 0.7f);
-        player.getWorld().spawnParticle(Particle.WITCH, player.getLocation().add(0, 1.0, 0), 45, 0.7, 1.0, 0.7, 0.05);
+        player.sendMessage("§5Genjutsu active (30s).");
+        player.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_ILLUSIONER_CAST_SPELL, 1.2f, 0.85f);
+        player.getWorld().spawnParticle(Particle.WITCH, player.getLocation().add(0, 1.0, 0), 35, 0.6, 0.9, 0.6, 0.04);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (activeGenjutsu.get(uuid) == state) {
                 activeGenjutsu.remove(uuid);
-                Player online = Bukkit.getPlayer(uuid);
-                if (online != null && online.isOnline()) {
-                    online.sendMessage("§7[GENJUTSU] Your illusion faded.");
-                }
             }
         }, GENJUTSU_DURATION_SECONDS * 20L);
     }
 
+    private void triggerBoogieWoogieSwap(Player user) {
+        UUID targetId = boogieTargets.get(user.getUniqueId());
+        if (targetId == null) {
+            user.sendMessage("§cNo Boogie Woogie target set. Use /boogiewoogie <player>.");
+            return;
+        }
+
+        Player target = Bukkit.getPlayer(targetId);
+        if (target == null || !target.isOnline() || target.isDead()) {
+            user.sendMessage("§cTarget unavailable.");
+            return;
+        }
+
+        if (!user.getWorld().equals(target.getWorld())) {
+            user.sendMessage("§cTarget is in another dimension.");
+            return;
+        }
+
+        double distSq = user.getLocation().distanceSquared(target.getLocation());
+        if (distSq > BOOGIE_MAX_DISTANCE_SQ) {
+            user.sendMessage("§cTarget must be within 15 blocks.");
+            return;
+        }
+
+        Location userLoc = user.getLocation().clone();
+        Location targetLoc = target.getLocation().clone();
+        Vector userVel = user.getVelocity().clone();
+        Vector targetVel = target.getVelocity().clone();
+
+        user.teleport(targetLoc);
+        target.teleport(userLoc);
+        user.setVelocity(targetVel);
+        target.setVelocity(userVel);
+
+        Sound clapSound = Sound.sound(
+                Key.key("animeabilities", "boogie_woogie"),
+                Sound.Source.PLAYER,
+                1.5f,
+                1.0f
+        );
+
+        World world = user.getWorld();
+        for (Player viewer : world.getPlayers()) {
+            if (viewer.getLocation().distanceSquared(userLoc) <= 900.0 || viewer.getLocation().distanceSquared(targetLoc) <= 900.0) {
+                viewer.playSound(clapSound, userLoc.getX(), userLoc.getY(), userLoc.getZ());
+                viewer.playSound(userLoc, org.bukkit.Sound.ENTITY_PLAYER_ATTACK_STRONG, 1.2f, 1.3f);
+                viewer.playSound(targetLoc, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.1f, 1.2f);
+            }
+        }
+
+        world.spawnParticle(Particle.PORTAL, userLoc.clone().add(0, 1, 0), 40, 0.5, 0.8, 0.5, 0.06);
+        world.spawnParticle(Particle.PORTAL, targetLoc.clone().add(0, 1, 0), 40, 0.5, 0.8, 0.5, 0.06);
+        world.spawnParticle(Particle.END_ROD, userLoc.clone().add(0, 1, 0), 18, 0.4, 0.6, 0.4, 0.03);
+        world.spawnParticle(Particle.END_ROD, targetLoc.clone().add(0, 1, 0), 18, 0.4, 0.6, 0.4, 0.03);
+    }
+
+    private void startMalevolentShrine(Player caster) {
+        Location center = caster.getLocation().clone();
+        World world = center.getWorld();
+        if (world == null) return;
+
+        caster.sendMessage("§4Malevolent Shrine unleashed.");
+
+        Sound shrineSound = Sound.sound(
+                Key.key("animeabilities", "shrine"),
+                Sound.Source.PLAYER,
+                1.6f,
+                1.0f
+        );
+
+        for (Player viewer : world.getPlayers()) {
+            if (viewer.getLocation().distanceSquared(center) <= 1024.0) {
+                viewer.playSound(shrineSound, center.getX(), center.getY(), center.getZ());
+                viewer.playSound(center, org.bukkit.Sound.ENTITY_WARDEN_ROAR, 1.1f, 0.7f);
+            }
+        }
+
+        Particle.DustOptions crimsonDust = new Particle.DustOptions(Color.fromRGB(165, 10, 20), 1.4f);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (ticks >= SHRINE_DURATION_TICKS || !caster.isOnline()) {
+                    cancel();
+                    return;
+                }
+
+                // Ring & dome edge particles
+                for (int i = 0; i < 36; i++) {
+                    double angle = (2.0 * Math.PI * i) / 36.0 + (ticks * 0.05);
+                    double x = center.getX() + Math.cos(angle) * SHRINE_RADIUS;
+                    double z = center.getZ() + Math.sin(angle) * SHRINE_RADIUS;
+                    world.spawnParticle(Particle.DUST, new Location(world, x, center.getY() + 0.3, z), 1, 0, 0, 0, 0, crimsonDust);
+                }
+
+                // Rapid invisible slashes inside 15-block radius every 10 ticks (0.5s)
+                if (ticks % 10 == 0) {
+                    for (LivingEntity entity : world.getLivingEntities()) {
+                        if (entity.getUniqueId().equals(caster.getUniqueId())) continue;
+                        if (entity.getLocation().distanceSquared(center) <= SHRINE_RADIUS_SQ) {
+                            Location slashLoc = entity.getLocation().add(0, 1.0, 0);
+                            world.spawnParticle(Particle.SWEEP_ATTACK, slashLoc, 3, 0.6, 0.5, 0.6, 0.0);
+                            world.spawnParticle(Particle.DUST, slashLoc, 10, 0.5, 0.6, 0.5, 0.02, crimsonDust);
+                            entity.damage(SHRINE_SLASH_DAMAGE, caster);
+                            entity.setNoDamageTicks(0);
+                        }
+                    }
+                    world.playSound(center, org.bukkit.Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1.2f, 0.9f);
+                }
+
+                ticks += 5;
+            }
+        }.runTaskTimer(this, 0L, 5L);
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerChat(PlayerChatEvent event) {
-        if (!event.getMessage().trim().equalsIgnoreCase("GEN")) {
-            return;
-        }
-
+        String msg = event.getMessage().trim();
         Player player = event.getPlayer();
-        if (!player.isOp()) {
+
+        if (msg.equalsIgnoreCase("A")) {
+            if (boogieTargets.containsKey(player.getUniqueId())) {
+                event.setCancelled(true);
+                Bukkit.getScheduler().runTask(this, () -> triggerBoogieWoogieSwap(player));
+            }
             return;
         }
 
-        event.setCancelled(true);
-        activateGenjutsuFor(player);
+        if (msg.equalsIgnoreCase("GEN")) {
+            if (!player.isOp()) {
+                return;
+            }
+            event.setCancelled(true);
+            Bukkit.getScheduler().runTask(this, () -> activateGenjutsuFor(player));
+            return;
+        }
+
+        if (msg.equalsIgnoreCase("SHRINE")) {
+            if (!player.isOp()) {
+                return;
+            }
+            event.setCancelled(true);
+            Bukkit.getScheduler().runTask(this, () -> startMalevolentShrine(player));
+        }
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         String cmd = command.getName().toLowerCase();
 
+        if (cmd.equals("boogiewoogie")) {
+            if (!(sender instanceof Player player)) {
+                sender.sendMessage("Only players can use /boogiewoogie.");
+                return true;
+            }
+            if (args.length < 1) {
+                player.sendMessage("§cUsage: /boogiewoogie <player>");
+                return true;
+            }
+            Player target = Bukkit.getPlayerExact(args[0]);
+            if (target == null || !target.isOnline()) {
+                player.sendMessage("§cPlayer not found.");
+                return true;
+            }
+            boogieTargets.put(player.getUniqueId(), target.getUniqueId());
+            player.sendMessage("§dBoogie Woogie target set to §f" + target.getName() + " §d(type A within 15 blocks).");
+            return true;
+        }
+
+        if (cmd.equals("shrine")) {
+            if (!(sender instanceof Player player)) {
+                sender.sendMessage("Only players can use /shrine.");
+                return true;
+            }
+            if (!hasAdminAccess(player)) {
+                player.sendMessage("§cOP required.");
+                return true;
+            }
+            startMalevolentShrine(player);
+            return true;
+        }
+
         if (cmd.equals("forcechat")) {
             if (!hasAdminAccess(sender)) {
-                sender.sendMessage("§cYou must be OP to use /forcechat.");
+                sender.sendMessage("§cOP required.");
                 return true;
             }
             if (args.length < 2) {
@@ -141,42 +315,39 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             }
             Player target = Bukkit.getPlayerExact(args[0]);
             if (target == null || !target.isOnline()) {
-                sender.sendMessage("§cPlayer or bot '" + args[0] + "' is not online.");
+                sender.sendMessage("§cPlayer not found.");
                 return true;
             }
             String message = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
             target.chat(message);
-            sender.sendMessage("§aForced §e" + target.getName() + " §ato chat: §f" + message);
             return true;
         }
 
         if (cmd.equals("forcecmd")) {
             if (!hasAdminAccess(sender)) {
-                sender.sendMessage("§cYou must be OP to use /forcecmd.");
+                sender.sendMessage("§cOP required.");
                 return true;
             }
             if (args.length < 2) {
-                sender.sendMessage("§cUsage: /forcecmd <player> <command without slash>");
+                sender.sendMessage("§cUsage: /forcecmd <player> <command>");
                 return true;
             }
             Player target = Bukkit.getPlayerExact(args[0]);
             if (target == null || !target.isOnline()) {
-                sender.sendMessage("§cPlayer or bot '" + args[0] + "' is not online.");
+                sender.sendMessage("§cPlayer not found.");
                 return true;
             }
             String rawCommand = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
             if (rawCommand.startsWith("/")) {
                 rawCommand = rawCommand.substring(1);
             }
-            boolean ran = target.performCommand(rawCommand);
-            sender.sendMessage("§aForced §e" + target.getName() + " §ato run command: §f/" + rawCommand
-                    + (ran ? " §7(executed)" : " §c(command returned false)"));
+            target.performCommand(rawCommand);
             return true;
         }
 
         if (cmd.equals("forcegen")) {
             if (!hasAdminAccess(sender)) {
-                sender.sendMessage("§cYou must be OP to use /forcegen.");
+                sender.sendMessage("§cOP required.");
                 return true;
             }
             if (args.length < 1) {
@@ -185,11 +356,10 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             }
             Player target = Bukkit.getPlayerExact(args[0]);
             if (target == null || !target.isOnline()) {
-                sender.sendMessage("§cPlayer or bot '" + args[0] + "' is not online.");
+                sender.sendMessage("§cPlayer not found.");
                 return true;
             }
             activateGenjutsuFor(target);
-            sender.sendMessage("§5Activated Genjutsu for §d" + target.getName() + "§5.");
             return true;
         }
 
@@ -203,17 +373,14 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }
 
         if (args.length > 0 && args[0].equalsIgnoreCase("cancel")) {
-            if (activeAnchors.remove(player.getUniqueId()) != null) {
-                player.sendMessage("§7[TIME REVERSE] Cancelled your active 20-block anchor.");
-            } else {
-                player.sendMessage("§7[TIME REVERSE] You don't have an active anchor.");
-            }
+            activeAnchors.remove(player.getUniqueId());
+            player.sendMessage("§7Anchor cancelled.");
             return true;
         }
 
         UUID uuid = player.getUniqueId();
         if (activeAnchors.containsKey(uuid)) {
-            player.sendMessage("§d§l[TIME REVERSE] §fYour 20-block anchor is already active!");
+            player.sendMessage("§dAnchor already active.");
             return true;
         }
 
@@ -221,7 +388,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         Long cooldownEnd = cooldowns.get(uuid);
         if (cooldownEnd != null && now < cooldownEnd) {
             long remaining = Math.max(1L, (cooldownEnd - now + 999L) / 1000L);
-            player.sendMessage("§c[TIME REVERSE] §fOn cooldown for §e" + remaining + "s§f.");
+            player.sendMessage("§cCooldown: " + remaining + "s.");
             return true;
         }
 
@@ -229,17 +396,12 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         activeAnchors.put(uuid, anchor);
         cooldowns.put(uuid, now + (COOLDOWN_SECONDS * 1000L));
 
-        player.sendMessage("§5§l[TIME REVERSE] §d20-block anchor locked! §fDying within §e"
-                + LOOP_DURATION_SECONDS + "s §freverts you and the area.");
-        player.playSound(player.getLocation(), Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.0f, 1.25f);
+        player.sendMessage("§5Time anchor locked (" + LOOP_DURATION_SECONDS + "s).");
+        player.playSound(player.getLocation(), org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.0f, 1.25f);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (activeAnchors.get(uuid) == anchor) {
                 activeAnchors.remove(uuid);
-                Player online = Bukkit.getPlayer(uuid);
-                if (online != null && online.isOnline()) {
-                    online.sendMessage("§7[TIME REVERSE] Your time anchor expired.");
-                }
             }
         }, LOOP_DURATION_SECONDS * 20L);
 
@@ -256,7 +418,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         if (cmd.equals("timereverse") && args.length == 1) {
             return List.of("cancel");
         }
-        if ((cmd.equals("forcechat") || cmd.equals("forcecmd") || cmd.equals("forcegen")) && args.length == 1) {
+        if ((cmd.equals("boogiewoogie") || cmd.equals("forcechat") || cmd.equals("forcecmd") || cmd.equals("forcegen")) && args.length == 1) {
             return Bukkit.getOnlinePlayers().stream().map(Player::getName).toList();
         }
         return List.of();
@@ -399,9 +561,8 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         player.setVelocity(new Vector(0, 0, 0));
         player.addPotionEffect(new PotionEffect(PotionEffectType.SLOW_FALLING, (int) SKY_HOLD_TICKS + 20, 1, false, false, false));
 
-        world.spawnParticle(Particle.SMOKE, deathSpot.clone().add(0, 1, 0), 50, 0.5, 0.7, 0.5, 0.03);
-        world.playSound(deathSpot, Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
-        player.sendMessage("§5§l[GENJUTSU] §dLifted high above for §e5s§d... §fpreparing to strike from behind!");
+        world.spawnParticle(Particle.SMOKE, deathSpot.clone().add(0, 1, 0), 40, 0.5, 0.7, 0.5, 0.03);
+        world.playSound(deathSpot, org.bukkit.Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
 
         BukkitRunnable existingTask = activeSkyHolds.remove(player.getUniqueId());
         if (existingTask != null) {
@@ -427,7 +588,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     lockLoc.setYaw(player.getLocation().getYaw());
                     lockLoc.setPitch(player.getLocation().getPitch());
                     player.teleport(lockLoc);
-                    player.getWorld().spawnParticle(Particle.PORTAL, lockLoc.clone().add(0, 1, 0), 14, 0.5, 0.6, 0.5, 0.06);
+                    player.getWorld().spawnParticle(Particle.PORTAL, lockLoc.clone().add(0, 1, 0), 12, 0.5, 0.6, 0.5, 0.06);
                     elapsedTicks += 5L;
                     return;
                 }
@@ -458,8 +619,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     finalDestination = candidate;
 
                     if (targetAttacker instanceof Player killerPlayer && killerPlayer.isOnline()) {
-                        killerPlayer.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 25, 0, false, false, false));
-                        killerPlayer.sendMessage("§5§l[GENJUTSU] §d" + player.getName() + " §fappeared §e10 blocks §fbehind you!");
+                        killerPlayer.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 20, 0, false, false, false));
                     }
                 } else {
                     finalDestination = genjutsu.origin.clone();
@@ -468,9 +628,8 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                 player.setFallDistance(0);
                 player.setVelocity(new Vector(0, 0, 0));
                 player.teleport(finalDestination);
-                world.spawnParticle(Particle.PORTAL, finalDestination.clone().add(0, 1, 0), 80, 0.7, 1.0, 0.7, 0.09);
-                player.playSound(finalDestination, Sound.ENTITY_ENDERMAN_TELEPORT, 1.3f, 0.8f);
-                player.sendMessage("§5§l[GENJUTSU] §dWarped 10 blocks behind with full gear!");
+                world.spawnParticle(Particle.PORTAL, finalDestination.clone().add(0, 1, 0), 70, 0.7, 1.0, 0.7, 0.09);
+                player.playSound(finalDestination, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.3f, 0.8f);
 
                 Bukkit.getScheduler().runTaskLater(AnimeAbilitiesPlugin.this, () -> cleanupGhostItems(ghostDrops), 40L);
             }
@@ -545,8 +704,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                 other.setVelocity(state.velocity);
                 double maxHp = resolveMaxHealth(other);
                 other.setHealth(Math.min(maxHp, Math.max(1.0, state.health)));
-                other.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 25, 0, false, false, false));
-                other.sendMessage("§d§l[TIME REVERSE] §fTime rewound around §d" + player.getName() + "§f!");
+                other.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 20, 0, false, false, false));
             }
         }
 
@@ -576,16 +734,16 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
         for (Player viewer : world.getPlayers()) {
             if (viewer.getLocation().distanceSquared(anchor.origin) <= (REWIND_RADIUS + 14.0) * (REWIND_RADIUS + 14.0)) {
-                viewer.playSound(anchor.origin, Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
-                viewer.playSound(anchor.origin, Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
+                viewer.playSound(anchor.origin, org.bukkit.Sound.BLOCK_RESPAWN_ANCHOR_DEPLETE, 1.2f, 0.7f);
+                viewer.playSound(anchor.origin, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
             }
         }
 
         Location burstLoc = anchor.origin.clone().add(0.0, 1.0, 0.0);
-        world.spawnParticle(Particle.REVERSE_PORTAL, burstLoc, 200, 4.5, 2.0, 4.5, 0.08);
-        world.spawnParticle(Particle.END_ROD, burstLoc, 65, 2.5, 1.5, 2.5, 0.05);
+        world.spawnParticle(Particle.REVERSE_PORTAL, burstLoc, 180, 4.5, 2.0, 4.5, 0.08);
+        world.spawnParticle(Particle.END_ROD, burstLoc, 55, 2.5, 1.5, 2.5, 0.05);
 
-        player.sendMessage("§5§l[TIME REVERSE] §dRewound! §fYou and the 20-block zone returned to your anchor.");
+        player.sendMessage("§5Time rewound.");
     }
 
     @EventHandler
@@ -593,6 +751,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         UUID uuid = event.getPlayer().getUniqueId();
         activeAnchors.remove(uuid);
         activeGenjutsu.remove(uuid);
+        boogieTargets.remove(uuid);
         BukkitRunnable task = activeSkyHolds.remove(uuid);
         if (task != null) {
             task.cancel();
@@ -609,7 +768,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                         return true;
                     }
                     Location auraLoc = player.getLocation().add(0.0, 1.0, 0.0);
-                    player.getWorld().spawnParticle(Particle.REVERSE_PORTAL, auraLoc, 10, 0.45, 0.5, 0.45, 0.02);
+                    player.getWorld().spawnParticle(Particle.REVERSE_PORTAL, auraLoc, 8, 0.45, 0.5, 0.45, 0.02);
                     return false;
                 });
 
@@ -619,7 +778,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                         return true;
                     }
                     Location auraLoc = player.getLocation().add(0.0, 1.0, 0.0);
-                    player.getWorld().spawnParticle(Particle.WITCH, auraLoc, 6, 0.45, 0.5, 0.45, 0.02);
+                    player.getWorld().spawnParticle(Particle.WITCH, auraLoc, 5, 0.45, 0.5, 0.45, 0.02);
                     return false;
                 });
             }
