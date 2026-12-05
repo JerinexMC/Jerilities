@@ -1,26 +1,42 @@
+
 name: AnimeAbilities
 version: 1.0.0
 main: com.jerinex.animeabilities.AnimeAbilitiesPlugin
 api-version: '1.21'
 author: Jerinex
+
 commands:
   timereverse:
     description: Activate a 20-block Time Reversal anchor that rewinds on death.
     aliases: [tr]
     usage: /timereverse [cancel]
+
   boogiewoogie:
     description: Bind a target player for Boogie Woogie swap (press A/a in chat within 15 blocks).
     aliases: [bw]
     usage: /boogiewoogie <player>
+
   forcechat:
     description: Force a player or bot to actually send a chat message.
     permission: animeabilities.admin
     usage: /forcechat <player> <message>
+
   forcecmd:
     description: Force a player or bot to run a command.
     permission: animeabilities.admin
     usage: /forcecmd <player> <command>
+
   forcegen:
     description: Force-activate Genjutsu on a target player or bot.
     permission: animeabilities.admin
     usage: /forcegen <player>
+
+  demonify:
+    description: Turn a player or bot into an automatic ability user.
+    permission: animeabilities.admin
+    usage: /demonify <player>
+
+permissions:
+  animeabilities.admin:
+    description: Allows administration of AnimeAbilities.
+    default: op
