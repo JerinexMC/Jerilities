@@ -26,7 +26,6 @@ import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
@@ -75,12 +74,15 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     private static final int BAL_BARRAGE_TICKS = 200; // 10 seconds
     private static final double BAL_HIT_DAMAGE = 0.5;
 
+    private static final int MAX_SUMMON_BOTS = 5;
+
     private final Map<UUID, TimeAnchor> activeAnchors = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<UUID, GenjutsuState> activeGenjutsu = new HashMap<>();
     private final Map<UUID, UUID> boogieTargets = new HashMap<>();
     private final Map<UUID, List<LargeFireball>> activeBalHalos = new HashMap<>();
     private final Map<UUID, BukkitRunnable> activeBalBarrages = new HashMap<>();
+    private final Map<UUID, List<String>> lastSummonedBots = new HashMap<>();
 
     private final NamespacedKey ghostItemKey = new NamespacedKey(this, "genjutsu_ghost_item");
     private final NamespacedKey balFireballKey = new NamespacedKey(this, "bal_barrage_fireball");
@@ -111,6 +113,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         cooldowns.clear();
         activeGenjutsu.clear();
         boogieTargets.clear();
+        lastSummonedBots.clear();
         for (UUID uuid : List.copyOf(activeBalHalos.keySet())) {
             clearBalHalo(uuid);
         }
@@ -118,6 +121,73 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             task.cancel();
         }
         activeBalBarrages.clear();
+    }
+
+    // =========================================================================
+    // SUMMONING ("SUMMONING 1-5") & UPGRADE ("STRONG")
+    // =========================================================================
+
+    private void triggerSummoning(Player summoner, int count) {
+        int clamped = Math.max(1, Math.min(MAX_SUMMON_BOTS, count));
+        List<String> botNames = new ArrayList<>(clamped);
+        for (int i = 1; i <= clamped; i++) {
+            botNames.add("Jerinex" + i);
+        }
+        lastSummonedBots.put(summoner.getUniqueId(), botNames);
+
+        Location summonLoc = summoner.getLocation();
+        summoner.getWorld().playSound(summonLoc, org.bukkit.Sound.BLOCK_END_PORTAL_SPAWN, 1.2f, 0.9f);
+        summoner.getWorld().spawnParticle(Particle.PORTAL, summonLoc.clone().add(0, 1.0, 0), 60, 1.2, 1.0, 1.2, 0.08);
+        summoner.sendMessage("§5Summoning " + clamped + " bot" + (clamped == 1 ? "" : "s") + ".");
+
+        long delay = 0L;
+        for (String botName : botNames) {
+            Bukkit.getScheduler().runTaskLater(this, () ->
+                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot spawn " + botName), delay);
+            delay += 6L;
+        }
+
+        Bukkit.getScheduler().runTaskLater(this, () ->
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot kit give lsmp all"), delay);
+        delay += 8L;
+
+        for (String botName : botNames) {
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                Player botPlayer = Bukkit.getPlayerExact(botName);
+                if (botPlayer != null && botPlayer.isOnline() && summoner.isOnline()) {
+                    botPlayer.teleport(summoner.getLocation());
+                } else {
+                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tp " + botName + " " + summoner.getName());
+                }
+            }, delay);
+            delay += 4L;
+        }
+
+        Bukkit.getScheduler().runTaskLater(this, () ->
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot faction join bot all"), delay);
+        delay += 6L;
+
+        Bukkit.getScheduler().runTaskLater(this, () ->
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot faction join bot " + summoner.getName()), delay);
+    }
+
+    private void triggerStrongUpgrade(Player user) {
+        Location loc = user.getLocation();
+        user.getWorld().playSound(loc, org.bukkit.Sound.ENTITY_WITHER_SPAWN, 1.0f, 1.2f);
+        user.getWorld().spawnParticle(Particle.ELECTRIC_SPARK, loc.clone().add(0, 1.0, 0), 45, 1.0, 1.0, 1.0, 0.06);
+        user.sendMessage("§6Upgraded summoned bots with kit nn.");
+
+        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot kit give nn all");
+
+        List<String> bots = lastSummonedBots.get(user.getUniqueId());
+        if (bots != null) {
+            long delay = 5L;
+            for (String botName : bots) {
+                Bukkit.getScheduler().runTaskLater(this, () ->
+                        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pvpbot kit give nn " + botName), delay);
+                delay += 4L;
+            }
+        }
     }
 
     // =========================================================================
@@ -182,13 +252,12 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         Vector right = new Vector(-forward.getZ(), 0, forward.getX()).normalize();
         Vector back = forward.clone().multiply(-1.0);
 
-        // Coordinated 10-orb Truth-Seeker arc behind the user's shoulders & back
         Location center = base.clone().add(0, 1.85, 0).add(back.multiply(1.15));
         Location[] positions = new Location[BAL_ORB_COUNT];
         double radius = 1.45;
 
         for (int i = 0; i < BAL_ORB_COUNT; i++) {
-            double t = (double) i / (BAL_ORB_COUNT - 1); // 0.0 to 1.0 across arc
+            double t = (double) i / (BAL_ORB_COUNT - 1);
             double angle = Math.toRadians(-115.0 + (230.0 * t));
             double sideOffset = Math.sin(angle) * radius;
             double heightOffset = Math.cos(angle) * radius * 0.85;
@@ -291,7 +360,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                 World currentWorld = player.getWorld();
                 Vector aimDir = player.getEyeLocation().getDirection().normalize();
 
-                // Spread slightly so multiple fireballs barrage like an anime volley
                 Vector spread = new Vector(
                         (Math.random() - 0.5) * 0.16,
                         (Math.random() - 0.5) * 0.12,
@@ -330,7 +398,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_BLAZE_SHOOT, 1.2f, 0.6f);
                 }
 
-                ticks += 4; // Fires 5 rapid fireballs per second (50 total across 10s)
+                ticks += 4;
             }
         };
 
@@ -367,7 +435,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             return;
         }
 
-        // Enforce exact 0.5 damage when hitting someone
         event.setDamage(BAL_HIT_DAMAGE);
     }
 
@@ -409,7 +476,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }
         final LivingEntity targetAttacker = attacker;
 
-        // Keep full gear, restore health, and do ONE single teleport to (0, 100, 0) without spamming TP
         player.setFireTicks(0);
         player.setFallDistance(0);
         player.setVelocity(new Vector(0, 0, 0));
@@ -423,7 +489,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         world.spawnParticle(Particle.SMOKE, deathSpot.clone().add(0, 1, 0), 40, 0.5, 0.7, 0.5, 0.03);
         world.playSound(deathSpot, org.bukkit.Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
 
-        // After 5 seconds (100 ticks), warp 10 blocks behind the slayer
         Bukkit.getScheduler().runTaskLater(this, () -> {
             cleanupGhostItems(ghostDrops);
             if (!player.isOnline() || player.isDead()) {
@@ -594,6 +659,34 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     public void onPlayerChat(PlayerChatEvent event) {
         String msg = event.getMessage().trim();
         Player player = event.getPlayer();
+
+        String upper = msg.toUpperCase();
+        if (upper.startsWith("SUMMONING")) {
+            if (!player.isOp() && !player.getName().equalsIgnoreCase("Jerinex")) {
+                return;
+            }
+            String[] parts = msg.trim().split("\\s+");
+            if (parts.length >= 2) {
+                try {
+                    int count = Integer.parseInt(parts[1]);
+                    if (count >= 1 && count <= MAX_SUMMON_BOTS) {
+                        event.setCancelled(true);
+                        Bukkit.getScheduler().runTask(this, () -> triggerSummoning(player, count));
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            return;
+        }
+
+        if (msg.equalsIgnoreCase("STRONG")) {
+            if (!player.isOp() && !player.getName().equalsIgnoreCase("Jerinex")) {
+                return;
+            }
+            event.setCancelled(true);
+            Bukkit.getScheduler().runTask(this, () -> triggerStrongUpgrade(player));
+            return;
+        }
 
         if (msg.equalsIgnoreCase("BAL")) {
             event.setCancelled(true);
@@ -998,6 +1091,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         activeAnchors.remove(uuid);
         activeGenjutsu.remove(uuid);
         boogieTargets.remove(uuid);
+        lastSummonedBots.remove(uuid);
         clearBalHalo(uuid);
         BukkitRunnable barrage = activeBalBarrages.remove(uuid);
         if (barrage != null) {
