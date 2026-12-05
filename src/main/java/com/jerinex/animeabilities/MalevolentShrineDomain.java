@@ -53,7 +53,9 @@ public final class MalevolentShrineDomain implements Listener {
     private static final int BLOCKS_PER_TICK = 1200;
     private static final int RESTORE_BLOCKS_PER_TICK = 2200;
 
-    private static final int SLASHES_PER_TICK = 12;
+    private static final int SLASHES_PER_WAVE = 12;
+    private static final int MIN_SLASH_INTERVAL_TICKS = 2;
+    private static final int MAX_SLASH_INTERVAL_TICKS = 6;
     private static final int SLASH_COOLDOWN_TICKS = 4;
     private static final double SLASH_DAMAGE = 3.0;
     private static final double SLASH_WIDTH = 2.0;
@@ -123,7 +125,9 @@ public final class MalevolentShrineDomain implements Listener {
 
                 if (tick < INITIAL_SLOW_TICKS) {
                     applySlow(domain, 1, 0.12f);
-                } else if (tick < FREEZE_END_TICK) {
+                } else if (!domain.completed) {
+                    // Freeze everyone except the caster for the ENTIRE sphere-building phase.
+                    // This begins before construction and continues until every domain block is placed.
                     freezePlayers(domain);
                 }
 
@@ -145,7 +149,15 @@ public final class MalevolentShrineDomain implements Listener {
                                 domain.origin.clone().add(0, 2, 0), 12, 5, 3, 5, 0.04);
                     }
                     applyCompletedDomainEffects(domain);
-                    performSlashes(domain);
+
+                    // A full-domain slash wave fires at a randomized 2-6 tick interval.
+                    if (domain.elapsedTicks >= domain.nextSlashTick) {
+                        performSlashes(domain);
+                        int interval = MIN_SLASH_INTERVAL_TICKS
+                                + random.nextInt(MAX_SLASH_INTERVAL_TICKS - MIN_SLASH_INTERVAL_TICKS + 1);
+                        domain.nextSlashTick = domain.elapsedTicks + interval;
+                    }
+
                     if (domain.completedTicks++ >= DOMAIN_DURATION_TICKS) {
                         finish(domain);
                         cancel();
@@ -260,7 +272,9 @@ public final class MalevolentShrineDomain implements Listener {
             player.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 30,
                     10, false, false, false), true);
             player.setWalkSpeed(0.0f);
+            player.setFlySpeed(0.0f);
             player.setVelocity(new Vector(0, 0, 0));
+            player.setFallDistance(0.0f);
         }
     }
 
@@ -308,7 +322,7 @@ public final class MalevolentShrineDomain implements Listener {
     private void performSlashes(Domain domain) {
         Player caster = Bukkit.getPlayer(domain.casterId);
 
-        for (int i = 0; i < SLASHES_PER_TICK; i++) {
+        for (int i = 0; i < SLASHES_PER_WAVE; i++) {
             double angle = random.nextDouble() * Math.PI * 2.0;
             double offset = (random.nextDouble() * 2.0 - 1.0) * (RADIUS - 2.0);
             double halfLength = Math.sqrt(Math.max(0.0, RADIUS_SQUARED - offset * offset));
@@ -486,6 +500,7 @@ public final class MalevolentShrineDomain implements Listener {
         private int nextBlock;
         private int elapsedTicks;
         private int completedTicks;
+        private int nextSlashTick;
         private boolean completed;
         private boolean finishing;
         private BukkitRunnable task;
@@ -513,15 +528,18 @@ public final class MalevolentShrineDomain implements Listener {
 
     private static final class PlayerState {
         private final float walkSpeed;
+        private final float flySpeed;
         private final PotionEffect oldSlowness;
 
         private PlayerState(Player player) {
             this.walkSpeed = player.getWalkSpeed();
+            this.flySpeed = player.getFlySpeed();
             this.oldSlowness = player.getPotionEffect(PotionEffectType.SLOWNESS);
         }
 
         private void restore(Player player) {
             player.setWalkSpeed(walkSpeed);
+            player.setFlySpeed(flySpeed);
             player.removePotionEffect(PotionEffectType.SLOWNESS);
             if (oldSlowness != null) player.addPotionEffect(oldSlowness, true);
         }
