@@ -14,7 +14,9 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
@@ -23,70 +25,95 @@ import org.bukkit.util.Vector;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 
 /**
- * Malevolent Shrine domain for AnimeAbilities.
- * The 70-block size is implemented as a 35-block radius.
+ * Malevolent Shrine implementation for Paper 1.21.11.
+ * The domain temporarily clears a spherical interior, creates a black-concrete
+ * shell, and places a barrier floor five blocks below the caster's feet.
+ * All changed blocks are snapshotted and restored when the domain ends.
  */
 public final class MalevolentShrineDomain implements Listener {
-    private static final double RADIUS = 35.0;
-    private static final double RADIUS_SQUARED = RADIUS * RADIUS;
 
-    private static final int SLOW_TICKS = 80;       // 0-4 seconds
-    private static final int FREEZE_END_TICK = 120; // 4-6 seconds
-    private static final int BUILD_START_TICK = 120;// 6 seconds
-    private static final int BUILD_END_TICK = 280;  // 14 seconds
-    private static final int DOMAIN_END_TICK = 1480;// 60 seconds after construction
+    private static final int RADIUS = 35;
+    private static final double RADIUS_SQUARED = RADIUS * RADIUS;
+    private static final int FLOOR_OFFSET = 5;
+
+    private static final int INITIAL_SLOW_TICKS = 80;
+    private static final int FREEZE_END_TICK = 120;
+    private static final int BUILD_START_TICK = 120;
+    private static final int BUILD_END_TICK = 280;
+    private static final int DOMAIN_DURATION_TICKS = 20 * 60;
+
+    // Spread the large block operation across ticks to avoid one enormous lag spike.
+    private static final int BLOCKS_PER_TICK = 1200;
+    private static final int RESTORE_BLOCKS_PER_TICK = 2200;
+
+    private static final int SLASHES_PER_TICK = 12;
+    private static final int SLASH_COOLDOWN_TICKS = 4;
+    private static final double SLASH_DAMAGE = 3.0;
+    private static final double SLASH_WIDTH = 2.0;
 
     private final AnimeAbilitiesPlugin plugin;
     private final Random random = new Random();
-
     private Domain activeDomain;
+    private boolean restoring;
 
     public MalevolentShrineDomain(AnimeAbilitiesPlugin plugin) {
         this.plugin = plugin;
     }
 
     public boolean activate(Player caster) {
-        if (activeDomain != null) {
-            caster.sendMessage("§cA Malevolent Shrine is already active.");
+        if (activeDomain != null || restoring) {
+            caster.sendMessage("§cA Malevolent Shrine is already active or restoring.");
             return false;
         }
         if (!caster.isOnline() || caster.isDead()) return false;
 
-        Location origin = caster.getLocation().getBlock().getLocation().add(0.5, 0, 0.5);
-        Domain domain = new Domain(caster, origin);
-        buildPlan(domain);
+        Location casterLocation = caster.getLocation();
+        World world = caster.getWorld();
+        Location origin = new Location(
+                world,
+                casterLocation.getBlockX() + 0.5,
+                casterLocation.getBlockY(),
+                casterLocation.getBlockZ() + 0.5
+        );
+
+        Domain domain = new Domain(caster.getUniqueId(), world, origin);
+        createBlockPlan(domain);
         activeDomain = domain;
 
-        caster.sendMessage("§4§lMALEVOLENT SHRINE");
-        caster.getWorld().playSound(origin, org.bukkit.Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.55f);
-        Sound shrineSound = Sound.sound(
+        caster.sendMessage("§4§lDOMAIN EXPANSION: MALEVOLENT SHRINE");
+        world.playSound(origin, org.bukkit.Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.55f);
+        world.playSound(origin, org.bukkit.Sound.ENTITY_ENDER_DRAGON_GROWL, 1.5f, 0.65f);
+
+        Sound customSound = Sound.sound(
                 Key.key("animeabilities", "shrine"),
                 Sound.Source.PLAYER,
                 2.0f,
                 1.0f
         );
-        for (Player viewer : domain.world.getPlayers()) {
+        for (Player viewer : world.getPlayers()) {
             if (inside(domain, viewer.getLocation())) {
-                viewer.playSound(shrineSound, origin.getX(), origin.getY(), origin.getZ());
+                viewer.playSound(customSound, origin.getX(), origin.getY(), origin.getZ());
             }
         }
-        caster.getWorld().spawnParticle(Particle.SOUL, origin.clone().add(0, 1, 0), 100, 2, 1, 2, 0.08);
 
         domain.task = new BukkitRunnable() {
             @Override
             public void run() {
-                if (activeDomain != domain) {
+                if (activeDomain != domain || domain.finishing) {
                     cancel();
                     return;
                 }
 
-                if (!caster.isOnline() || caster.isDead() || !caster.getWorld().equals(domain.world)) {
+                Player casterPlayer = Bukkit.getPlayer(domain.casterId);
+                if (casterPlayer == null || !casterPlayer.isOnline() || casterPlayer.isDead()
+                        || !casterPlayer.getWorld().equals(domain.world)) {
                     finish(domain);
                     cancel();
                     return;
@@ -94,34 +121,36 @@ public final class MalevolentShrineDomain implements Listener {
 
                 int tick = domain.elapsedTicks;
 
-                if (tick < FREEZE_END_TICK) {
-                    applyMovementEffects(domain, tick < SLOW_TICKS ? 1 : 10);
-                } else if (tick < DOMAIN_END_TICK) {
-                    applyMovementEffects(domain, 1);
+                if (tick < INITIAL_SLOW_TICKS) {
+                    applySlow(domain, 1, 0.12f);
+                } else if (tick < FREEZE_END_TICK) {
+                    freezePlayers(domain);
                 }
 
-                if (tick >= BUILD_START_TICK && tick < BUILD_END_TICK) {
-                    placeQueuedBlocks(domain, 27);
+                if (tick >= BUILD_START_TICK && domain.nextBlock < domain.blockPlan.size()) {
+                    processBlockPlan(domain, BLOCKS_PER_TICK);
                 }
-
                 if (tick >= BUILD_START_TICK && tick <= BUILD_END_TICK) {
                     drawSphere(domain, tick);
                 }
 
-                if (tick == BUILD_END_TICK) {
-                    caster.sendMessage("§4§lDOMAIN COMPLETE §c— Malevolent Shrine!");
-                    domain.world.playSound(domain.origin, org.bukkit.Sound.ENTITY_ENDER_DRAGON_GROWL, 2.0f, 0.65f);
-                    domain.world.spawnParticle(Particle.EXPLOSION, domain.origin.clone().add(0, 3, 0), 8, 4, 2, 4, 0.05);
-                }
-
-                if (tick > BUILD_END_TICK && tick < DOMAIN_END_TICK && tick % 2 == 0) {
+                // Do not start the one-minute combat phase until every block is in place.
+                if (tick >= BUILD_END_TICK && domain.nextBlock >= domain.blockPlan.size()) {
+                    if (!domain.completed) {
+                        domain.completed = true;
+                        casterPlayer.sendMessage("§4§lMALEVOLENT SHRINE COMPLETE!");
+                        domain.world.playSound(domain.origin,
+                                org.bukkit.Sound.ENTITY_ENDER_DRAGON_GROWL, 2.0f, 0.7f);
+                        domain.world.spawnParticle(Particle.EXPLOSION,
+                                domain.origin.clone().add(0, 2, 0), 12, 5, 3, 5, 0.04);
+                    }
+                    applyCompletedDomainEffects(domain);
                     performSlashes(domain);
-                }
-
-                if (tick >= DOMAIN_END_TICK) {
-                    finish(domain);
-                    cancel();
-                    return;
+                    if (domain.completedTicks++ >= DOMAIN_DURATION_TICKS) {
+                        finish(domain);
+                        cancel();
+                        return;
+                    }
                 }
 
                 domain.elapsedTicks++;
@@ -131,157 +160,201 @@ public final class MalevolentShrineDomain implements Listener {
         return true;
     }
 
-    private void buildPlan(Domain domain) {
-        int floorY = domain.origin.getBlockY() - 1;
+    /** Creates an air-clearing plan for the sphere, a black-concrete shell, and the barrier floor. */
+    private void createBlockPlan(Domain domain) {
         int centerX = domain.origin.getBlockX();
+        int centerY = domain.origin.getBlockY() + 30;
         int centerZ = domain.origin.getBlockZ();
+        int floorY = domain.origin.getBlockY() - FLOOR_OFFSET;
 
-        // Flat circular barrier floor, 70 blocks across.
-        for (int x = -35; x <= 35; x++) {
-            for (int z = -35; z <= 35; z++) {
-                if ((x * x) + (z * z) <= 35 * 35) {
-                    addPlacement(domain, centerX + x, floorY, centerZ + z, Material.BARRIER);
+        // Include every block position inside the 35-block sphere. Interior becomes air;
+        // the outer 1.5-block band becomes black concrete. The bottom opening is the barrier floor.
+        for (int x = -RADIUS; x <= RADIUS; x++) {
+            for (int y = -RADIUS; y <= RADIUS; y++) {
+                int worldY = centerY + y;
+                if (worldY < domain.world.getMinHeight() || worldY >= domain.world.getMaxHeight()) continue;
+                for (int z = -RADIUS; z <= RADIUS; z++) {
+                    double distanceSquared = (double) x * x + (double) y * y + (double) z * z;
+                    if (distanceSquared > RADIUS_SQUARED) continue;
+
+                    int worldX = centerX + x;
+                    int worldZ = centerZ + z;
+                    Material target;
+
+                    // Leave the bottom-most plane open for the barrier floor.
+                    if (worldY == floorY && distanceSquared >= (RADIUS - 1.5) * (RADIUS - 1.5)) {
+                        continue;
+                    }
+
+                    if (distanceSquared >= (RADIUS - 1.5) * (RADIUS - 1.5)) {
+                        target = Material.BLACK_CONCRETE;
+                    } else {
+                        target = Material.AIR;
+                    }
+                    domain.blockPlan.add(new BlockChange(worldX, worldY, worldZ, target));
                 }
             }
         }
 
-        // Malevolent Shrine: raised blackstone base, four pillars, layered roof and spire.
-        int baseY = floorY + 1;
-        for (int x = -5; x <= 5; x++) {
-            for (int z = -5; z <= 5; z++) {
-                addPlacement(domain, centerX + x, baseY, centerZ + z, Material.POLISHED_BLACKSTONE_BRICKS);
-            }
-        }
-
-        for (int y = 1; y <= 8; y++) {
-            for (int sx : new int[]{-4, 4}) {
-                for (int sz : new int[]{-4, 4}) {
-                    addPlacement(domain, centerX + sx, baseY + y, centerZ + sz, Material.NETHER_BRICKS);
+        // Barrier floor is a full circular disk five blocks below the caster's feet.
+        for (int x = -RADIUS; x <= RADIUS; x++) {
+            for (int z = -RADIUS; z <= RADIUS; z++) {
+                if (x * x + z * z <= RADIUS_SQUARED) {
+                    int y = floorY;
+                    if (y >= domain.world.getMinHeight() && y < domain.world.getMaxHeight()) {
+                        domain.blockPlan.add(new BlockChange(centerX + x, y, centerZ + z, Material.BARRIER));
+                    }
                 }
-            }
-        }
-
-        for (int x = -6; x <= 6; x++) {
-            for (int z = -6; z <= 6; z++) {
-                if (Math.abs(x) == 6 || Math.abs(z) == 6 || (Math.abs(x) <= 3 && Math.abs(z) <= 3)) {
-                    addPlacement(domain, centerX + x, baseY + 9, centerZ + z, Material.RED_NETHER_BRICKS);
-                }
-            }
-        }
-        for (int x = -4; x <= 4; x++) {
-            for (int z = -4; z <= 4; z++) {
-                if (Math.abs(x) == 4 || Math.abs(z) == 4) {
-                    addPlacement(domain, centerX + x, baseY + 10, centerZ + z, Material.RED_NETHER_BRICKS);
-                }
-            }
-        }
-        for (int y = 10; y <= 14; y++) {
-            addPlacement(domain, centerX, baseY + y, centerZ, Material.GOLD_BLOCK);
-            if (y <= 12) {
-                addPlacement(domain, centerX + 1, baseY + y, centerZ, Material.NETHER_BRICKS);
-                addPlacement(domain, centerX - 1, baseY + y, centerZ, Material.NETHER_BRICKS);
             }
         }
     }
 
-    private void addPlacement(Domain domain, int x, int y, int z, Material material) {
-        domain.placements.add(new BlockPlacement(new Location(domain.world, x, y, z), material));
-    }
-
-    private void placeQueuedBlocks(Domain domain, int amount) {
-        int placed = 0;
-        while (placed < amount && domain.nextPlacement < domain.placements.size()) {
-            BlockPlacement placement = domain.placements.get(domain.nextPlacement++);
-            Block block = placement.location.getBlock();
-
-            if (!domain.originalBlocks.containsKey(placement.location)) {
-                domain.originalBlocks.put(placement.location.clone(), block.getState());
+    private void processBlockPlan(Domain domain, int limit) {
+        int processed = 0;
+        while (processed < limit && domain.nextBlock < domain.blockPlan.size()) {
+            BlockChange change = domain.blockPlan.get(domain.nextBlock++);
+            Block block = domain.world.getBlockAt(change.x, change.y, change.z);
+            if (block.getType() != change.material) {
+                domain.originalBlocks.putIfAbsent(block, block.getState());
+                block.setType(change.material, false);
             }
-            block.setType(placement.material, false);
-            placed++;
+            processed++;
         }
     }
 
     private void drawSphere(Domain domain, int tick) {
-        double progress = Math.min(1.0, (tick - BUILD_START_TICK) / (double) (BUILD_END_TICK - BUILD_START_TICK));
+        double progress = Math.min(1.0, (tick - BUILD_START_TICK)
+                / (double) (BUILD_END_TICK - BUILD_START_TICK));
         double radius = RADIUS * progress;
-        Location sphereCenter = domain.origin.clone().add(0, 34.5, 0);
+        Location center = domain.origin.clone().add(0, 30, 0);
 
-        // A sparse expanding spherical shell; no permanent blocks are used for the shell.
-        for (int i = 0; i < 96; i++) {
-            double y = 1.0 - 2.0 * ((i + 0.5) / 96.0);
-            double ring = Math.sqrt(Math.max(0, 1.0 - y * y));
+        // Sparse particle outline while the actual black-concrete shell is being built.
+        for (int i = 0; i < 72; i++) {
+            double yy = 1.0 - 2.0 * ((i + 0.5) / 72.0);
+            double ring = Math.sqrt(Math.max(0.0, 1.0 - yy * yy));
             double angle = i * Math.PI * (3.0 - Math.sqrt(5.0));
-            double x = Math.cos(angle) * ring;
-            double z = Math.sin(angle) * ring;
-            Location point = sphereCenter.clone().add(x * radius, y * radius, z * radius);
+            Location point = center.clone().add(
+                    Math.cos(angle) * ring * radius,
+                    yy * radius,
+                    Math.sin(angle) * ring * radius
+            );
             domain.world.spawnParticle(Particle.DUST, point, 1, 0, 0, 0, 0,
-                    new Particle.DustOptions(org.bukkit.Color.fromRGB(105, 8, 20), 1.5f));
+                    new Particle.DustOptions(org.bukkit.Color.fromRGB(20, 20, 20), 1.8f));
         }
     }
 
-    private void applyMovementEffects(Domain domain, int amplifier) {
+    private void applySlow(Domain domain, int amplifier, float walkSpeed) {
         for (Player player : domain.world.getPlayers()) {
-            if (!inside(domain, player.getLocation())) continue;
-            if (player.getUniqueId().equals(domain.casterId)) continue;
+            if (!inside(domain, player.getLocation()) || isCaster(domain, player)) continue;
+            savePlayer(domain, player);
+            player.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 30,
+                    amplifier, false, false, false), true);
+            player.setWalkSpeed(walkSpeed);
+        }
+    }
 
-            PlayerState state = domain.playerStates.computeIfAbsent(player.getUniqueId(), id -> new PlayerState(player));
-            int duration = 30;
-            player.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, duration, amplifier, false, false, false), true);
-            if (amplifier >= 10) {
-                player.setWalkSpeed(0.0f);
-                player.setFlySpeed(0.0f);
-                player.addPotionEffect(new PotionEffect(PotionEffectType.JUMP_BOOST, duration, 250, false, false, false), true);
-                player.setVelocity(new Vector(0, 0, 0));
-            } else {
-                player.setWalkSpeed(state.walkSpeed);
-                player.setFlySpeed(state.flySpeed);
+    private void freezePlayers(Domain domain) {
+        for (Player player : domain.world.getPlayers()) {
+            if (!inside(domain, player.getLocation()) || isCaster(domain, player)) continue;
+            savePlayer(domain, player);
+            player.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 30,
+                    10, false, false, false), true);
+            player.setWalkSpeed(0.0f);
+            player.setVelocity(new Vector(0, 0, 0));
+        }
+    }
+
+    private void applyCompletedDomainEffects(Domain domain) {
+        for (Player player : domain.world.getPlayers()) {
+            if (!inside(domain, player.getLocation()) || isCaster(domain, player)) continue;
+            savePlayer(domain, player);
+            player.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 30,
+                    8, false, false, false), true);
+            player.setWalkSpeed(0.025f);
+
+            // A solid block at the eye or head is treated as suffocation. Move the player
+            // to a clear point close to the caster, still well inside the 35-block radius.
+            if (isSuffocating(player)) {
+                Location safe = domain.world.getHighestBlockAt(
+                        domain.origin.getBlockX() + 2,
+                        domain.origin.getBlockZ() + 2
+                ).getLocation().add(0.5, 1.0, 0.5);
+                safe.setY(domain.origin.getY());
+                if (safe.distanceSquared(domain.origin) > 20 * 20) {
+                    safe = domain.origin.clone().add(2, 0, 2);
+                }
+                player.teleport(safe);
+                player.setFallDistance(0);
+            }
+
+            Vector velocity = player.getVelocity();
+            if (velocity.getY() > 0) {
+                velocity.setY(0);
+                player.setVelocity(velocity);
             }
         }
     }
 
+    private boolean isSuffocating(Player player) {
+        Location eye = player.getEyeLocation();
+        Location head = player.getLocation().clone().add(0, 1.0, 0);
+        return !eye.getBlock().isPassable() || !head.getBlock().isPassable();
+    }
+
+    private void savePlayer(Domain domain, Player player) {
+        domain.playerStates.computeIfAbsent(player.getUniqueId(), id -> new PlayerState(player));
+    }
+
     private void performSlashes(Domain domain) {
         Player caster = Bukkit.getPlayer(domain.casterId);
-        for (int slash = 0; slash < 3; slash++) {
+
+        for (int i = 0; i < SLASHES_PER_TICK; i++) {
             double angle = random.nextDouble() * Math.PI * 2.0;
-            double offset = (random.nextDouble() - 0.5) * 38.0;
-            double y = domain.origin.getY() + 1.0 + random.nextDouble() * 9.0;
+            double offset = (random.nextDouble() * 2.0 - 1.0) * (RADIUS - 2.0);
+            double halfLength = Math.sqrt(Math.max(0.0, RADIUS_SQUARED - offset * offset));
+            double y = domain.origin.getY() + random.nextDouble() * 25.0;
 
             Vector direction = new Vector(Math.cos(angle), 0, Math.sin(angle));
             Vector perpendicular = new Vector(-direction.getZ(), 0, direction.getX());
-            Location start = domain.origin.clone().add(perpendicular.clone().multiply(offset))
-                    .add(direction.clone().multiply(-RADIUS));
-            Location end = domain.origin.clone().add(perpendicular.clone().multiply(offset))
-                    .add(direction.clone().multiply(RADIUS));
+            Location center = domain.origin.clone().add(perpendicular.multiply(offset));
+            Location start = center.clone().subtract(direction.clone().multiply(halfLength));
+            Location end = center.clone().add(direction.clone().multiply(halfLength));
             start.setY(y);
             end.setY(y);
 
             Vector segment = end.toVector().subtract(start.toVector());
             double length = segment.length();
-            Vector step = segment.clone().normalize().multiply(2.0);
-            for (double distance = 0; distance <= length; distance += 2.0) {
-                Location particleLoc = start.clone().add(step.clone().multiply(distance / 2.0));
-                domain.world.spawnParticle(Particle.SWEEP_ATTACK, particleLoc, 1, 0, 0, 0, 0);
-                domain.world.spawnParticle(Particle.CRIT, particleLoc, 2, 0.15, 0.12, 0.15, 0.02);
+            Vector unit = segment.clone().normalize();
+
+            // Draw a full-length sweep, sampled sparsely enough to keep particle load reasonable.
+            for (double distance = 0; distance <= length; distance += 5.0) {
+                Location point = start.clone().add(unit.clone().multiply(distance));
+                domain.world.spawnParticle(Particle.SWEEP_ATTACK, point, 1, 0.15, 0.15, 0.15, 0);
+                domain.world.spawnParticle(Particle.CRIT, point, 2, 0.2, 0.2, 0.2, 0.02);
             }
 
             for (Player target : domain.world.getPlayers()) {
-                if (target.getUniqueId().equals(domain.casterId) || !inside(domain, target.getLocation())) continue;
-                if (distanceToSegmentSquared(target.getLocation().toVector().add(new Vector(0, 0.9, 0)),
-                        start.toVector(), end.toVector()) <= 2.0) {
-                    if (caster != null && caster.isOnline()) {
-                        target.damage(0.75, caster);
-                    } else {
-                        target.damage(0.75);
-                    }
-                    domain.world.spawnParticle(Particle.DAMAGE_INDICATOR,
-                            target.getLocation().add(0, 1, 0), 4, 0.25, 0.35, 0.25, 0.02);
-                }
+                if (isCaster(domain, target) || !inside(domain, target.getLocation())) continue;
+                Vector targetPoint = target.getLocation().toVector().add(new Vector(0, 0.9, 0));
+                if (distanceToSegmentSquared(targetPoint, start.toVector(), end.toVector())
+                        > SLASH_WIDTH * SLASH_WIDTH) continue;
+
+                int allowedAt = domain.slashCooldowns.getOrDefault(target.getUniqueId(), 0);
+                if (domain.elapsedTicks < allowedAt) continue;
+                domain.slashCooldowns.put(target.getUniqueId(),
+                        domain.elapsedTicks + SLASH_COOLDOWN_TICKS);
+                target.setNoDamageTicks(0);
+                if (caster != null && caster.isOnline()) target.damage(SLASH_DAMAGE, caster);
+                else target.damage(SLASH_DAMAGE);
+                domain.world.spawnParticle(Particle.DAMAGE_INDICATOR,
+                        target.getLocation().add(0, 1, 0), 6, 0.25, 0.3, 0.25, 0.03);
             }
         }
-        if (domain.elapsedTicks % 10 == 0) {
-            domain.world.playSound(domain.origin, org.bukkit.Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1.2f,
-                    0.65f + random.nextFloat() * 0.55f);
+
+        if (domain.completedTicks % 10 == 0) {
+            domain.world.playSound(domain.origin,
+                    org.bukkit.Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1.5f,
+                    0.65f + random.nextFloat() * 0.45f);
         }
     }
 
@@ -289,115 +362,168 @@ public final class MalevolentShrineDomain implements Listener {
         Vector segment = end.clone().subtract(start);
         double lengthSquared = segment.lengthSquared();
         if (lengthSquared == 0) return point.distanceSquared(start);
-        double t = Math.max(0, Math.min(1, point.clone().subtract(start).dot(segment) / lengthSquared));
+        double t = point.clone().subtract(start).dot(segment) / lengthSquared;
+        t = Math.max(0.0, Math.min(1.0, t));
         Vector projection = start.clone().add(segment.multiply(t));
         return point.distanceSquared(projection);
     }
 
     private boolean inside(Domain domain, Location location) {
-        return location.getWorld().equals(domain.world)
-                && location.distanceSquared(domain.origin) <= RADIUS_SQUARED;
+        if (location.getWorld() == null || !location.getWorld().equals(domain.world)) return false;
+        double dx = location.getX() - domain.origin.getX();
+        double dz = location.getZ() - domain.origin.getZ();
+        return dx * dx + dz * dz <= RADIUS_SQUARED
+                && location.getY() >= domain.origin.getY() - 7
+                && location.getY() <= domain.origin.getY() + 67;
+    }
+
+    private boolean isCaster(Domain domain, Player player) {
+        return player.getUniqueId().equals(domain.casterId);
     }
 
     private void finish(Domain domain) {
-        if (domain.finished) return;
-        domain.finished = true;
-
+        if (domain.finishing) return;
+        domain.finishing = true;
         if (domain.task != null) domain.task.cancel();
 
-        // Restore every block changed by the domain, including the barrier floor and shrine.
-        for (BlockState original : domain.originalBlocks.values()) {
-            original.update(true, false);
-        }
-
-        // Restore potion effects and movement settings for everyone affected.
+        // Restore player movement and the slowness effect that existed before the domain.
         for (Map.Entry<UUID, PlayerState> entry : domain.playerStates.entrySet()) {
             Player player = Bukkit.getPlayer(entry.getKey());
-            if (player != null && player.isOnline()) {
-                entry.getValue().restore(player);
-                player.sendMessage("§7Malevolent Shrine has ended.");
-            }
+            if (player != null && player.isOnline()) entry.getValue().restore(player);
         }
 
-        domain.world.spawnParticle(Particle.REVERSE_PORTAL, domain.origin.clone().add(0, 2, 0),
-                180, 8, 5, 8, 0.12);
-        domain.world.playSound(domain.origin, org.bukkit.Sound.BLOCK_BEACON_DEACTIVATE, 2.0f, 0.6f);
-
-        if (activeDomain == domain) activeDomain = null;
+        // Restore blocks gradually instead of causing a single massive rollback spike.
+        restoring = true;
+        List<BlockState> states = new ArrayList<>(domain.originalBlocks.values());
+        new BukkitRunnable() {
+            private int index;
+            @Override
+            public void run() {
+                int count = 0;
+                while (count < RESTORE_BLOCKS_PER_TICK && index < states.size()) {
+                    states.get(index++).update(true, false);
+                    count++;
+                }
+                if (index >= states.size()) {
+                    cancel();
+                    if (activeDomain == domain) activeDomain = null;
+                    restoring = false;
+                    Player caster = Bukkit.getPlayer(domain.casterId);
+                    if (caster != null && caster.isOnline()) {
+                        caster.sendMessage("§7Malevolent Shrine has ended. The terrain has been restored.");
+                    }
+                }
+            }
+        }.runTaskTimer(plugin, 1L, 1L);
     }
 
     public void shutdown() {
-        if (activeDomain != null) finish(activeDomain);
+        Domain domain = activeDomain;
+        if (domain == null) return;
+        if (domain.task != null) domain.task.cancel();
+        for (Map.Entry<UUID, PlayerState> entry : domain.playerStates.entrySet()) {
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player != null && player.isOnline()) entry.getValue().restore(player);
+        }
+        for (BlockState state : domain.originalBlocks.values()) {
+            state.update(true, false);
+        }
+        activeDomain = null;
+        restoring = false;
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void onDomainBlockBreak(BlockBreakEvent event) {
-        if (activeDomain != null && isModifiedArea(activeDomain, event.getBlock().getLocation())) {
+    public void onBlockBreak(BlockBreakEvent event) {
+        if (activeDomain != null && isDomainBlock(activeDomain, event.getBlock())) {
             event.setCancelled(true);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void onDomainBlockPlace(BlockPlaceEvent event) {
-        if (activeDomain != null && isModifiedArea(activeDomain, event.getBlock().getLocation())) {
+    public void onBlockPlace(BlockPlaceEvent event) {
+        if (activeDomain != null && isDomainBlock(activeDomain, event.getBlock())) {
             event.setCancelled(true);
         }
     }
 
-    private boolean isModifiedArea(Domain domain, Location location) {
-        return location.getWorld().equals(domain.world)
-                && location.distanceSquared(domain.origin) <= RADIUS_SQUARED;
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        if (activeDomain == null || !event.getLocation().getWorld().equals(activeDomain.world)) return;
+        event.blockList().removeIf(block -> isDomainBlock(activeDomain, block));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        if (activeDomain == null || !event.getBlock().getWorld().equals(activeDomain.world)) return;
+        event.blockList().removeIf(block -> isDomainBlock(activeDomain, block));
+    }
+
+    private boolean isDomainBlock(Domain domain, Block block) {
+        if (!block.getWorld().equals(domain.world)) return false;
+        int dx = block.getX() - domain.origin.getBlockX();
+        int dz = block.getZ() - domain.origin.getBlockZ();
+        int dy = block.getY() - (domain.origin.getBlockY() + 30);
+        return dx * dx + dy * dy + dz * dz <= RADIUS_SQUARED
+                || block.getY() == domain.origin.getBlockY() - FLOOR_OFFSET
+                && dx * dx + dz * dz <= RADIUS_SQUARED;
     }
 
     @EventHandler
-    public void onPlayerQuit(PlayerQuitEvent event) {
-        if (activeDomain != null) {
-            PlayerState state = activeDomain.playerStates.remove(event.getPlayer().getUniqueId());
-            if (state != null) state.restore(event.getPlayer());
-        }
+    public void onQuit(PlayerQuitEvent event) {
+        if (activeDomain == null) return;
+        // The saved state remains until the domain ends; if they rejoin during it,
+        // the normal effect loop will continue applying the domain restrictions.
     }
 
     private static final class Domain {
-        final UUID casterId;
-        final Location origin;
-        final World world;
-        final List<BlockPlacement> placements = new ArrayList<>();
-        final Map<Location, BlockState> originalBlocks = new HashMap<>();
-        final Map<UUID, PlayerState> playerStates = new HashMap<>();
-        int nextPlacement;
-        int elapsedTicks;
-        boolean finished;
-        BukkitRunnable task;
+        private final UUID casterId;
+        private final World world;
+        private final Location origin;
+        private final List<BlockChange> blockPlan = new ArrayList<>();
+        private final Map<Block, BlockState> originalBlocks = new HashMap<>();
+        private final Map<UUID, PlayerState> playerStates = new HashMap<>();
+        private final Map<UUID, Integer> slashCooldowns = new HashMap<>();
+        private int nextBlock;
+        private int elapsedTicks;
+        private int completedTicks;
+        private boolean completed;
+        private boolean finishing;
+        private BukkitRunnable task;
 
-        Domain(Player caster, Location origin) {
-            this.casterId = caster.getUniqueId();
-            this.origin = origin.clone();
-            this.world = origin.getWorld();
+        private Domain(UUID casterId, World world, Location origin) {
+            this.casterId = casterId;
+            this.world = world;
+            this.origin = origin;
+        }
+    }
+
+    private static final class BlockChange {
+        private final int x;
+        private final int y;
+        private final int z;
+        private final Material material;
+
+        private BlockChange(int x, int y, int z, Material material) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.material = material;
         }
     }
 
     private static final class PlayerState {
-        final float walkSpeed;
-        final float flySpeed;
-        final List<PotionEffect> effects = new ArrayList<>();
+        private final float walkSpeed;
+        private final PotionEffect oldSlowness;
 
-        PlayerState(Player player) {
+        private PlayerState(Player player) {
             this.walkSpeed = player.getWalkSpeed();
-            this.flySpeed = player.getFlySpeed();
-            this.effects.addAll(player.getActivePotionEffects());
+            this.oldSlowness = player.getPotionEffect(PotionEffectType.SLOWNESS);
         }
 
-        void restore(Player player) {
+        private void restore(Player player) {
             player.setWalkSpeed(walkSpeed);
-            player.setFlySpeed(flySpeed);
-            for (PotionEffect current : player.getActivePotionEffects()) {
-                player.removePotionEffect(current.getType());
-            }
-            for (PotionEffect effect : effects) {
-                player.addPotionEffect(effect, true);
-            }
+            player.removePotionEffect(PotionEffectType.SLOWNESS);
+            if (oldSlowness != null) player.addPotionEffect(oldSlowness, true);
         }
     }
-
-    private record BlockPlacement(Location location, Material material) {}
 }
