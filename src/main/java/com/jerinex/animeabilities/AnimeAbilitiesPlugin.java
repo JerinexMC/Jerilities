@@ -38,6 +38,7 @@ import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.util.Vector;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,11 +64,18 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     @Override
     public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
-        if (getCommand("timereverse") != null) {
-            getCommand("timereverse").setTabCompleter(this);
-        }
+        registerTabCompleter("timereverse");
+        registerTabCompleter("forcechat");
+        registerTabCompleter("forcecmd");
+        registerTabCompleter("forcegen");
         startAuraTask();
         getLogger().info("AnimeAbilities enabled for Paper 1.21.11.");
+    }
+
+    private void registerTabCompleter(String cmdName) {
+        if (getCommand(cmdName) != null) {
+            getCommand(cmdName).setTabCompleter(this);
+        }
     }
 
     @Override
@@ -81,19 +89,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         activeSkyHolds.clear();
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void onPlayerChat(PlayerChatEvent event) {
-        if (!event.getMessage().trim().equalsIgnoreCase("GEN")) {
-            return;
-        }
-
-        Player player = event.getPlayer();
-        if (!player.isOp()) {
-            return;
-        }
-
-        event.setCancelled(true);
-
+    private void activateGenjutsuFor(Player player) {
         UUID uuid = player.getUniqueId();
         GenjutsuState state = new GenjutsuState(uuid, player.getLocation().clone());
         activeGenjutsu.put(uuid, state);
@@ -115,14 +111,94 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }, GENJUTSU_DURATION_SECONDS * 20L);
     }
 
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPlayerChat(PlayerChatEvent event) {
+        if (!event.getMessage().trim().equalsIgnoreCase("GEN")) {
+            return;
+        }
+
+        Player player = event.getPlayer();
+        if (!player.isOp()) {
+            return;
+        }
+
+        event.setCancelled(true);
+        activateGenjutsuFor(player);
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        String cmd = command.getName().toLowerCase();
+
+        if (cmd.equals("forcechat")) {
+            if (!hasAdminAccess(sender)) {
+                sender.sendMessage("§cYou must be OP to use /forcechat.");
+                return true;
+            }
+            if (args.length < 2) {
+                sender.sendMessage("§cUsage: /forcechat <player> <message>");
+                return true;
+            }
+            Player target = Bukkit.getPlayerExact(args[0]);
+            if (target == null || !target.isOnline()) {
+                sender.sendMessage("§cPlayer or bot '" + args[0] + "' is not online.");
+                return true;
+            }
+            String message = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
+            target.chat(message);
+            sender.sendMessage("§aForced §e" + target.getName() + " §ato chat: §f" + message);
+            return true;
+        }
+
+        if (cmd.equals("forcecmd")) {
+            if (!hasAdminAccess(sender)) {
+                sender.sendMessage("§cYou must be OP to use /forcecmd.");
+                return true;
+            }
+            if (args.length < 2) {
+                sender.sendMessage("§cUsage: /forcecmd <player> <command without slash>");
+                return true;
+            }
+            Player target = Bukkit.getPlayerExact(args[0]);
+            if (target == null || !target.isOnline()) {
+                sender.sendMessage("§cPlayer or bot '" + args[0] + "' is not online.");
+                return true;
+            }
+            String rawCommand = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
+            if (rawCommand.startsWith("/")) {
+                rawCommand = rawCommand.substring(1);
+            }
+            boolean ran = target.performCommand(rawCommand);
+            sender.sendMessage("§aForced §e" + target.getName() + " §ato run command: §f/" + rawCommand
+                    + (ran ? " §7(executed)" : " §c(command returned false)"));
+            return true;
+        }
+
+        if (cmd.equals("forcegen")) {
+            if (!hasAdminAccess(sender)) {
+                sender.sendMessage("§cYou must be OP to use /forcegen.");
+                return true;
+            }
+            if (args.length < 1) {
+                sender.sendMessage("§cUsage: /forcegen <player>");
+                return true;
+            }
+            Player target = Bukkit.getPlayerExact(args[0]);
+            if (target == null || !target.isOnline()) {
+                sender.sendMessage("§cPlayer or bot '" + args[0] + "' is not online.");
+                return true;
+            }
+            activateGenjutsuFor(target);
+            sender.sendMessage("§5Activated Genjutsu for §d" + target.getName() + "§5.");
+            return true;
+        }
+
         if (!(sender instanceof Player player)) {
             sender.sendMessage("Only players can use Time Reverse.");
             return true;
         }
 
-        if (!command.getName().equalsIgnoreCase("timereverse")) {
+        if (!cmd.equals("timereverse")) {
             return false;
         }
 
@@ -170,10 +246,18 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         return true;
     }
 
+    private boolean hasAdminAccess(CommandSender sender) {
+        return sender.isOp() || sender.hasPermission("animeabilities.admin");
+    }
+
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (command.getName().equalsIgnoreCase("timereverse") && args.length == 1) {
+        String cmd = command.getName().toLowerCase();
+        if (cmd.equals("timereverse") && args.length == 1) {
             return List.of("cancel");
+        }
+        if ((cmd.equals("forcechat") || cmd.equals("forcecmd") || cmd.equals("forcegen")) && args.length == 1) {
+            return Bukkit.getOnlinePlayers().stream().map(Player::getName).toList();
         }
         return List.of();
     }
@@ -258,7 +342,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     public void onFatalDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
 
-        // Protect player while suspended in the sky during Genjutsu
         if (activeSkyHolds.containsKey(player.getUniqueId())) {
             event.setCancelled(true);
             return;
@@ -291,10 +374,8 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         World world = deathSpot.getWorld();
         if (world == null) return;
 
-        // 1. Spawn ghost drops using the player's actual inventory/armor/offhand ItemStacks
         List<Item> ghostDrops = spawnRealStackGhostDrops(player, deathSpot);
 
-        // 2. Identify attacker if killed by an entity/projectile
         LivingEntity attacker = null;
         if (damageEvent instanceof EntityDamageByEntityEvent byEntity) {
             Entity damager = byEntity.getDamager();
@@ -306,7 +387,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }
         final LivingEntity targetAttacker = attacker;
 
-        // 3. Keep full gear/armor/shield on the player, heal up, and warp high into the sky for 5 seconds
         player.setFireTicks(0);
         player.setFallDistance(0);
         player.setVelocity(new Vector(0, 0, 0));
@@ -323,13 +403,11 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         world.playSound(deathSpot, Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
         player.sendMessage("§5§l[GENJUTSU] §dLifted high above for §e5s§d... §fpreparing to strike from behind!");
 
-        // Cancel any previous sky hold task for this player
         BukkitRunnable existingTask = activeSkyHolds.remove(player.getUniqueId());
         if (existingTask != null) {
             existingTask.cancel();
         }
 
-        // Hold player suspended in the sky for 5 seconds (100 ticks), then TP 10 blocks behind enemy
         BukkitRunnable holdTask = new BukkitRunnable() {
             long elapsedTicks = 0L;
 
@@ -354,7 +432,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     return;
                 }
 
-                // 5 seconds complete -> teleport 10 blocks behind enemy (or fallback origin)
                 activeSkyHolds.remove(player.getUniqueId());
                 cancel();
 
@@ -371,7 +448,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     Location candidate = targetAttacker.getLocation().clone().subtract(backDir.multiply(BEHIND_ENEMY_DISTANCE));
                     candidate.setY(targetAttacker.getLocation().getY());
 
-                    // If block at feet/head is solid, nudge up slightly to clear it
                     if (candidate.getBlock().getType().isSolid() || candidate.clone().add(0, 1, 0).getBlock().getType().isSolid()) {
                         int highestY = world.getHighestBlockYAt(candidate) + 1;
                         candidate.setY(Math.max(candidate.getY(), highestY));
@@ -417,7 +493,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         World world = spot.getWorld();
         if (world == null) return spawned;
 
-        // Uses the player's actual ItemStack objects (not new cloned stacks) so they mirror their real items
         for (ItemStack armorPiece : player.getInventory().getArmorContents()) {
             if (armorPiece != null && armorPiece.getType() != Material.AIR) {
                 spawned.add(dropGhostEntity(world, spot, armorPiece));
