@@ -8,6 +8,13 @@ commands:
     description: Activate a 20-block Time Reversal anchor that rewinds on death.
     aliases: [tr]
     usage: /timereverse [cancel]
+  boogiewoogie:
+    description: Bind a target player for Boogie Woogie swap (press A/a in chat within 15 blocks).
+    aliases: [bw]
+    usage: /boogiewoogie <player>
+  shrine:
+    description: Unleash Malevolent Shrine slashes in a 15-block radius.
+    usage: /shrine
   forcechat:
     description: Force a player or bot to actually send a chat message.
     permission: animeabilities.admin
