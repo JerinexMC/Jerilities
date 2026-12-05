@@ -1,9 +1,19 @@
 {
-  "time_reverse": {
-    "subtitle": "Time Reverses",
+  "boogie_woogie": {
+    "subtitle": "Boogie Woogie Swap",
     "sounds": [
       {
-        "name": "animeabilities:time_reverse",
+        "name": "animeabilities:boogie_woogie",
+        "volume": 1.0,
+        "pitch": 1.0
+      }
+    ]
+  },
+  "shrine": {
+    "subtitle": "Malevolent Shrine",
+    "sounds": [
+      {
+        "name": "animeabilities:shrine",
         "volume": 1.0,
         "pitch": 1.0
       }
