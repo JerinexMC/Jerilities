@@ -17,20 +17,26 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Fireball;
 import org.bukkit.entity.Item;
+import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.entity.ProjectileHitEvent;
 import org.bukkit.event.player.PlayerChatEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -54,8 +60,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     private static final long COOLDOWN_SECONDS = 40L;
 
     private static final long GENJUTSU_DURATION_SECONDS = 30L;
-    private static final double SKY_HEIGHT_OFFSET = 45.0;
-    private static final long SKY_HOLD_TICKS = 100L; // 5 seconds
+    private static final long GENJUTSU_WAIT_TICKS = 100L; // 5 seconds at (0, 100, 0)
     private static final double BEHIND_ENEMY_DISTANCE = 10.0;
 
     private static final double BOOGIE_MAX_DISTANCE = 15.0;
@@ -66,12 +71,19 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     private static final int SHRINE_DURATION_TICKS = 240; // 12 seconds
     private static final double SHRINE_SLASH_DAMAGE = 3.0;
 
+    private static final int BAL_ORB_COUNT = 10;
+    private static final int BAL_BARRAGE_TICKS = 200; // 10 seconds
+    private static final double BAL_HIT_DAMAGE = 0.5;
+
     private final Map<UUID, TimeAnchor> activeAnchors = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<UUID, GenjutsuState> activeGenjutsu = new HashMap<>();
-    private final Map<UUID, BukkitRunnable> activeSkyHolds = new HashMap<>();
     private final Map<UUID, UUID> boogieTargets = new HashMap<>();
+    private final Map<UUID, List<LargeFireball>> activeBalHalos = new HashMap<>();
+    private final Map<UUID, BukkitRunnable> activeBalBarrages = new HashMap<>();
+
     private final NamespacedKey ghostItemKey = new NamespacedKey(this, "genjutsu_ghost_item");
+    private final NamespacedKey balFireballKey = new NamespacedKey(this, "bal_barrage_fireball");
 
     @Override
     public void onEnable() {
@@ -83,6 +95,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         registerTabCompleter("forcecmd");
         registerTabCompleter("forcegen");
         startAuraTask();
+        startBalHaloTask();
         getLogger().info("AnimeAbilities enabled for Paper 1.21.11.");
     }
 
@@ -98,11 +111,269 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         cooldowns.clear();
         activeGenjutsu.clear();
         boogieTargets.clear();
-        for (BukkitRunnable task : activeSkyHolds.values()) {
+        for (UUID uuid : List.copyOf(activeBalHalos.keySet())) {
+            clearBalHalo(uuid);
+        }
+        for (BukkitRunnable task : activeBalBarrages.values()) {
             task.cancel();
         }
-        activeSkyHolds.clear();
+        activeBalBarrages.clear();
     }
+
+    // =========================================================================
+    // TRUTH-SEEKER FIREBALL BARRAGE ("BAL" + RIGHT CLICK FOR 10 SECONDS)
+    // =========================================================================
+
+    private void spawnBalHalo(Player player) {
+        UUID uuid = player.getUniqueId();
+        clearBalHalo(uuid);
+        BukkitRunnable existingBarrage = activeBalBarrages.remove(uuid);
+        if (existingBarrage != null) {
+            existingBarrage.cancel();
+        }
+
+        World world = player.getWorld();
+        List<LargeFireball> orbs = new ArrayList<>(BAL_ORB_COUNT);
+        Location[] slots = computeHaloPositions(player);
+
+        for (int i = 0; i < BAL_ORB_COUNT; i++) {
+            LargeFireball orb = world.spawn(slots[i], LargeFireball.class, fb -> {
+                fb.setShooter(player);
+                fb.setGravity(false);
+                fb.setDirection(new Vector(0, 0, 0));
+                fb.setVelocity(new Vector(0, 0, 0));
+                fb.setYield(2.0f);
+                fb.setIsIncendiary(true);
+                fb.setInvulnerable(true);
+                fb.getPersistentDataContainer().set(balFireballKey, PersistentDataType.STRING, uuid.toString());
+            });
+            orbs.add(orb);
+        }
+
+        activeBalHalos.put(uuid, orbs);
+
+        Location loc = player.getLocation();
+        world.playSound(loc, org.bukkit.Sound.ENTITY_WITHER_SPAWN, 1.1f, 0.65f);
+        world.playSound(loc, org.bukkit.Sound.ENTITY_BLAZE_AMBIENT, 1.4f, 0.55f);
+        world.spawnParticle(Particle.LARGE_SMOKE, loc.clone().add(0, 1.3, 0), 35, 0.9, 0.7, 0.9, 0.03);
+        player.sendMessage("§6§l[BAL] §e10 orbs formed behind you. Right-click to unleash barrage.");
+    }
+
+    private void clearBalHalo(UUID uuid) {
+        List<LargeFireball> orbs = activeBalHalos.remove(uuid);
+        if (orbs != null) {
+            for (LargeFireball orb : orbs) {
+                if (orb != null && orb.isValid()) {
+                    orb.remove();
+                }
+            }
+        }
+    }
+
+    private Location[] computeHaloPositions(Player player) {
+        Location base = player.getLocation();
+        World world = base.getWorld();
+        Vector forward = base.getDirection().clone().setY(0);
+        if (forward.lengthSquared() < 0.0001) {
+            forward = new Vector(0, 0, 1);
+        } else {
+            forward.normalize();
+        }
+        Vector right = new Vector(-forward.getZ(), 0, forward.getX()).normalize();
+        Vector back = forward.clone().multiply(-1.0);
+
+        // Coordinated 10-orb Truth-Seeker arc behind the user's shoulders & back
+        Location center = base.clone().add(0, 1.85, 0).add(back.multiply(1.15));
+        Location[] positions = new Location[BAL_ORB_COUNT];
+        double radius = 1.45;
+
+        for (int i = 0; i < BAL_ORB_COUNT; i++) {
+            double t = (double) i / (BAL_ORB_COUNT - 1); // 0.0 to 1.0 across arc
+            double angle = Math.toRadians(-115.0 + (230.0 * t));
+            double sideOffset = Math.sin(angle) * radius;
+            double heightOffset = Math.cos(angle) * radius * 0.85;
+            double depthOffset = Math.abs(Math.sin(angle)) * 0.35;
+
+            Location slot = center.clone()
+                    .add(right.clone().multiply(sideOffset))
+                    .add(0, heightOffset, 0)
+                    .add(forward.clone().multiply(depthOffset));
+            slot.setWorld(world);
+            positions[i] = slot;
+        }
+        return positions;
+    }
+
+    private void startBalHaloTask() {
+        Particle.DustOptions darkChakraDust = new Particle.DustOptions(Color.fromRGB(25, 10, 10), 1.35f);
+
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                activeBalHalos.entrySet().removeIf(entry -> {
+                    Player player = Bukkit.getPlayer(entry.getKey());
+                    if (player == null || !player.isOnline() || player.isDead()) {
+                        for (LargeFireball orb : entry.getValue()) {
+                            if (orb != null && orb.isValid()) orb.remove();
+                        }
+                        return true;
+                    }
+
+                    List<LargeFireball> orbs = entry.getValue();
+                    orbs.removeIf(orb -> orb == null || !orb.isValid());
+                    if (orbs.isEmpty()) {
+                        return true;
+                    }
+
+                    Location[] slots = computeHaloPositions(player);
+                    World world = player.getWorld();
+                    for (int i = 0; i < orbs.size() && i < slots.length; i++) {
+                        LargeFireball orb = orbs.get(i);
+                        orb.teleport(slots[i]);
+                        orb.setVelocity(new Vector(0, 0, 0));
+                        orb.setDirection(new Vector(0, 0, 0));
+                        world.spawnParticle(Particle.DUST, slots[i], 2, 0.12, 0.12, 0.12, 0.0, darkChakraDust);
+                        world.spawnParticle(Particle.FLAME, slots[i], 1, 0.08, 0.08, 0.08, 0.01);
+                    }
+                    return false;
+                });
+            }
+        }.runTaskTimer(this, 1L, 1L);
+    }
+
+    @EventHandler(priority = EventPriority.NORMAL)
+    public void onRightClickBarrage(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) return;
+        Action action = event.getAction();
+        if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) return;
+
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+        List<LargeFireball> haloOrbs = activeBalHalos.remove(uuid);
+        if (haloOrbs == null || haloOrbs.isEmpty()) {
+            return;
+        }
+
+        event.setCancelled(true);
+        launchBalBarrage(player, haloOrbs);
+    }
+
+    private void launchBalBarrage(Player player, List<LargeFireball> haloOrbs) {
+        UUID uuid = player.getUniqueId();
+        BukkitRunnable previous = activeBalBarrages.remove(uuid);
+        if (previous != null) {
+            previous.cancel();
+        }
+
+        World world = player.getWorld();
+        world.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_ENDER_DRAGON_GROWL, 1.3f, 0.75f);
+        world.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_WITHER_SHOOT, 1.4f, 0.6f);
+        player.sendMessage("§4§l[BAL] §c10s Fireball Barrage unleashed!");
+
+        BukkitRunnable barrageTask = new BukkitRunnable() {
+            int ticks = 0;
+            int haloIndex = 0;
+
+            @Override
+            public void run() {
+                if (ticks >= BAL_BARRAGE_TICKS || !player.isOnline() || player.isDead()) {
+                    while (haloIndex < haloOrbs.size()) {
+                        LargeFireball leftover = haloOrbs.get(haloIndex++);
+                        if (leftover != null && leftover.isValid()) {
+                            leftover.remove();
+                        }
+                    }
+                    activeBalBarrages.remove(uuid);
+                    cancel();
+                    return;
+                }
+
+                World currentWorld = player.getWorld();
+                Vector aimDir = player.getEyeLocation().getDirection().normalize();
+
+                // Spread slightly so multiple fireballs barrage like an anime volley
+                Vector spread = new Vector(
+                        (Math.random() - 0.5) * 0.16,
+                        (Math.random() - 0.5) * 0.12,
+                        (Math.random() - 0.5) * 0.16
+                );
+                Vector shotDir = aimDir.clone().add(spread).normalize();
+
+                LargeFireball projectile = null;
+                while (haloIndex < haloOrbs.size()) {
+                    LargeFireball candidate = haloOrbs.get(haloIndex++);
+                    if (candidate != null && candidate.isValid() && candidate.getWorld().equals(currentWorld)) {
+                        projectile = candidate;
+                        break;
+                    }
+                }
+
+                if (projectile == null) {
+                    Location spawnLoc = player.getEyeLocation().clone().add(aimDir.clone().multiply(1.4));
+                    projectile = currentWorld.spawn(spawnLoc, LargeFireball.class, fb -> {
+                        fb.setShooter(player);
+                        fb.setYield(2.0f);
+                        fb.setIsIncendiary(true);
+                        fb.getPersistentDataContainer().set(balFireballKey, PersistentDataType.STRING, uuid.toString());
+                    });
+                }
+
+                projectile.setInvulnerable(false);
+                projectile.setGravity(false);
+                projectile.setDirection(shotDir);
+                projectile.setVelocity(shotDir.clone().multiply(2.1));
+
+                currentWorld.spawnParticle(Particle.FLAME, projectile.getLocation(), 8, 0.2, 0.2, 0.2, 0.04);
+                currentWorld.spawnParticle(Particle.LARGE_SMOKE, projectile.getLocation(), 4, 0.15, 0.15, 0.15, 0.02);
+                currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_GHAST_SHOOT, 1.1f, 0.7f + (float) (Math.random() * 0.35));
+                if (ticks % 8 == 0) {
+                    currentWorld.playSound(player.getLocation(), org.bukkit.Sound.ENTITY_BLAZE_SHOOT, 1.2f, 0.6f);
+                }
+
+                ticks += 4; // Fires 5 rapid fireballs per second (50 total across 10s)
+            }
+        };
+
+        activeBalBarrages.put(uuid, barrageTask);
+        barrageTask.runTaskTimer(this, 0L, 4L);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBalFireballDirectHit(ProjectileHitEvent event) {
+        if (!(event.getEntity() instanceof Fireball fireball)) return;
+        if (!fireball.getPersistentDataContainer().has(balFireballKey, PersistentDataType.STRING)) return;
+
+        if (event.getHitEntity() instanceof LivingEntity target) {
+            if (fireball.getShooter() instanceof Player shooter && target.getUniqueId().equals(shooter.getUniqueId())) {
+                event.setCancelled(true);
+                return;
+            }
+            target.setNoDamageTicks(0);
+            if (fireball.getShooter() instanceof LivingEntity shooter) {
+                target.damage(BAL_HIT_DAMAGE, shooter);
+            } else {
+                target.damage(BAL_HIT_DAMAGE);
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBalFireballDamageScale(EntityDamageByEntityEvent event) {
+        if (!(event.getDamager() instanceof Fireball fireball)) return;
+        if (!fireball.getPersistentDataContainer().has(balFireballKey, PersistentDataType.STRING)) return;
+
+        if (fireball.getShooter() instanceof Player shooter && event.getEntity().getUniqueId().equals(shooter.getUniqueId())) {
+            event.setCancelled(true);
+            return;
+        }
+
+        // Enforce exact 0.5 damage when hitting someone
+        event.setDamage(BAL_HIT_DAMAGE);
+    }
+
+    // =========================================================================
+    // GENJUTSU ("GEN") — GHOST DROPS + SINGLE TP TO (0, 100, 0) + 10-BLOCK WARP
+    // =========================================================================
 
     private void activateGenjutsuFor(Player player) {
         UUID uuid = player.getUniqueId();
@@ -119,6 +390,86 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             }
         }, GENJUTSU_DURATION_SECONDS * 20L);
     }
+
+    private void triggerGenjutsuStructureAndBehindWarp(Player player, GenjutsuState genjutsu, EntityDamageEvent damageEvent) {
+        Location deathSpot = player.getLocation().clone();
+        World world = deathSpot.getWorld();
+        if (world == null) return;
+
+        List<Item> ghostDrops = spawnRealStackGhostDrops(player, deathSpot);
+
+        LivingEntity attacker = null;
+        if (damageEvent instanceof EntityDamageByEntityEvent byEntity) {
+            Entity damager = byEntity.getDamager();
+            if (damager instanceof LivingEntity living) {
+                attacker = living;
+            } else if (damager instanceof Projectile proj && proj.getShooter() instanceof LivingEntity shooter) {
+                attacker = shooter;
+            }
+        }
+        final LivingEntity targetAttacker = attacker;
+
+        // Keep full gear, restore health, and do ONE single teleport to (0, 100, 0) without spamming TP
+        player.setFireTicks(0);
+        player.setFallDistance(0);
+        player.setVelocity(new Vector(0, 0, 0));
+        double maxHp = resolveMaxHealth(player);
+        player.setHealth(Math.min(maxHp, Math.max(12.0, maxHp * 0.85)));
+        player.updateInventory();
+
+        Location structureSpot = new Location(world, 0.5, 100.0, 0.5, player.getLocation().getYaw(), player.getLocation().getPitch());
+        player.teleport(structureSpot);
+
+        world.spawnParticle(Particle.SMOKE, deathSpot.clone().add(0, 1, 0), 40, 0.5, 0.7, 0.5, 0.03);
+        world.playSound(deathSpot, org.bukkit.Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
+
+        // After 5 seconds (100 ticks), warp 10 blocks behind the slayer
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            cleanupGhostItems(ghostDrops);
+            if (!player.isOnline() || player.isDead()) {
+                return;
+            }
+
+            Location finalDestination;
+            if (targetAttacker != null && targetAttacker.isValid() && targetAttacker.getWorld().equals(world)) {
+                Vector backDir = targetAttacker.getLocation().getDirection().clone();
+                backDir.setY(0);
+                if (backDir.lengthSquared() < 0.0001) {
+                    backDir = new Vector(0, 0, -1);
+                } else {
+                    backDir.normalize();
+                }
+
+                Location candidate = targetAttacker.getLocation().clone().subtract(backDir.multiply(BEHIND_ENEMY_DISTANCE));
+                candidate.setY(targetAttacker.getLocation().getY());
+
+                if (candidate.getBlock().getType().isSolid() || candidate.clone().add(0, 1, 0).getBlock().getType().isSolid()) {
+                    int highestY = world.getHighestBlockYAt(candidate) + 1;
+                    candidate.setY(Math.max(candidate.getY(), highestY));
+                }
+
+                Vector lookAtTarget = targetAttacker.getLocation().toVector().subtract(candidate.toVector());
+                candidate.setDirection(lookAtTarget);
+                finalDestination = candidate;
+
+                if (targetAttacker instanceof Player killerPlayer && killerPlayer.isOnline()) {
+                    killerPlayer.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 20, 0, false, false, false));
+                }
+            } else {
+                finalDestination = genjutsu.origin.clone();
+            }
+
+            player.setFallDistance(0);
+            player.setVelocity(new Vector(0, 0, 0));
+            player.teleport(finalDestination);
+            world.spawnParticle(Particle.PORTAL, finalDestination.clone().add(0, 1, 0), 70, 0.7, 1.0, 0.7, 0.09);
+            player.playSound(finalDestination, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.3f, 0.8f);
+        }, GENJUTSU_WAIT_TICKS);
+    }
+
+    // =========================================================================
+    // BOOGIE WOOGIE ("A" / "a") & MALEVOLENT SHRINE ("SHRINE" / "/shrine")
+    // =========================================================================
 
     private void triggerBoogieWoogieSwap(Player user) {
         UUID targetId = boogieTargets.get(user.getUniqueId());
@@ -209,7 +560,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     return;
                 }
 
-                // Ring & dome edge particles
                 for (int i = 0; i < 36; i++) {
                     double angle = (2.0 * Math.PI * i) / 36.0 + (ticks * 0.05);
                     double x = center.getX() + Math.cos(angle) * SHRINE_RADIUS;
@@ -217,7 +567,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
                     world.spawnParticle(Particle.DUST, new Location(world, x, center.getY() + 0.3, z), 1, 0, 0, 0, 0, crimsonDust);
                 }
 
-                // Rapid invisible slashes inside 15-block radius every 10 ticks (0.5s)
                 if (ticks % 10 == 0) {
                     for (LivingEntity entity : world.getLivingEntities()) {
                         if (entity.getUniqueId().equals(caster.getUniqueId())) continue;
@@ -237,10 +586,20 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         }.runTaskTimer(this, 0L, 5L);
     }
 
+    // =========================================================================
+    // CHAT & COMMAND HANDLERS
+    // =========================================================================
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerChat(PlayerChatEvent event) {
         String msg = event.getMessage().trim();
         Player player = event.getPlayer();
+
+        if (msg.equalsIgnoreCase("BAL")) {
+            event.setCancelled(true);
+            Bukkit.getScheduler().runTask(this, () -> spawnBalHalo(player));
+            return;
+        }
 
         if (msg.equalsIgnoreCase("A")) {
             if (boogieTargets.containsKey(player.getUniqueId())) {
@@ -504,11 +863,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     public void onFatalDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
 
-        if (activeSkyHolds.containsKey(player.getUniqueId())) {
-            event.setCancelled(true);
-            return;
-        }
-
         if (player.getHealth() - event.getFinalDamage() > 0.0) {
             return;
         }
@@ -519,7 +873,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         if (genjutsu != null) {
             event.setCancelled(true);
             activeGenjutsu.remove(uuid);
-            triggerGenjutsuSkyAndBehindWarp(player, genjutsu, event);
+            triggerGenjutsuStructureAndBehindWarp(player, genjutsu, event);
             return;
         }
 
@@ -529,114 +883,6 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
             activeAnchors.remove(uuid);
             rewindTime(player, anchor);
         }
-    }
-
-    private void triggerGenjutsuSkyAndBehindWarp(Player player, GenjutsuState genjutsu, EntityDamageEvent damageEvent) {
-        Location deathSpot = player.getLocation().clone();
-        World world = deathSpot.getWorld();
-        if (world == null) return;
-
-        List<Item> ghostDrops = spawnRealStackGhostDrops(player, deathSpot);
-
-        LivingEntity attacker = null;
-        if (damageEvent instanceof EntityDamageByEntityEvent byEntity) {
-            Entity damager = byEntity.getDamager();
-            if (damager instanceof LivingEntity living) {
-                attacker = living;
-            } else if (damager instanceof Projectile proj && proj.getShooter() instanceof LivingEntity shooter) {
-                attacker = shooter;
-            }
-        }
-        final LivingEntity targetAttacker = attacker;
-
-        player.setFireTicks(0);
-        player.setFallDistance(0);
-        player.setVelocity(new Vector(0, 0, 0));
-        double maxHp = resolveMaxHealth(player);
-        player.setHealth(Math.min(maxHp, Math.max(12.0, maxHp * 0.85)));
-        player.updateInventory();
-
-        Location skySpot = deathSpot.clone().add(0.0, SKY_HEIGHT_OFFSET, 0.0);
-        player.teleport(skySpot);
-        player.setVelocity(new Vector(0, 0, 0));
-        player.addPotionEffect(new PotionEffect(PotionEffectType.SLOW_FALLING, (int) SKY_HOLD_TICKS + 20, 1, false, false, false));
-
-        world.spawnParticle(Particle.SMOKE, deathSpot.clone().add(0, 1, 0), 40, 0.5, 0.7, 0.5, 0.03);
-        world.playSound(deathSpot, org.bukkit.Sound.ENTITY_ILLUSIONER_MIRROR_MOVE, 1.4f, 0.9f);
-
-        BukkitRunnable existingTask = activeSkyHolds.remove(player.getUniqueId());
-        if (existingTask != null) {
-            existingTask.cancel();
-        }
-
-        BukkitRunnable holdTask = new BukkitRunnable() {
-            long elapsedTicks = 0L;
-
-            @Override
-            public void run() {
-                if (!player.isOnline() || player.isDead()) {
-                    cleanupGhostItems(ghostDrops);
-                    activeSkyHolds.remove(player.getUniqueId());
-                    cancel();
-                    return;
-                }
-
-                if (elapsedTicks < SKY_HOLD_TICKS) {
-                    player.setFallDistance(0);
-                    player.setVelocity(new Vector(0, 0, 0));
-                    Location lockLoc = skySpot.clone();
-                    lockLoc.setYaw(player.getLocation().getYaw());
-                    lockLoc.setPitch(player.getLocation().getPitch());
-                    player.teleport(lockLoc);
-                    player.getWorld().spawnParticle(Particle.PORTAL, lockLoc.clone().add(0, 1, 0), 12, 0.5, 0.6, 0.5, 0.06);
-                    elapsedTicks += 5L;
-                    return;
-                }
-
-                activeSkyHolds.remove(player.getUniqueId());
-                cancel();
-
-                Location finalDestination;
-                if (targetAttacker != null && targetAttacker.isValid() && targetAttacker.getWorld().equals(world)) {
-                    Vector backDir = targetAttacker.getLocation().getDirection().clone();
-                    backDir.setY(0);
-                    if (backDir.lengthSquared() < 0.0001) {
-                        backDir = new Vector(0, 0, -1);
-                    } else {
-                        backDir.normalize();
-                    }
-
-                    Location candidate = targetAttacker.getLocation().clone().subtract(backDir.multiply(BEHIND_ENEMY_DISTANCE));
-                    candidate.setY(targetAttacker.getLocation().getY());
-
-                    if (candidate.getBlock().getType().isSolid() || candidate.clone().add(0, 1, 0).getBlock().getType().isSolid()) {
-                        int highestY = world.getHighestBlockYAt(candidate) + 1;
-                        candidate.setY(Math.max(candidate.getY(), highestY));
-                    }
-
-                    Vector lookAtTarget = targetAttacker.getLocation().toVector().subtract(candidate.toVector());
-                    candidate.setDirection(lookAtTarget);
-                    finalDestination = candidate;
-
-                    if (targetAttacker instanceof Player killerPlayer && killerPlayer.isOnline()) {
-                        killerPlayer.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 20, 0, false, false, false));
-                    }
-                } else {
-                    finalDestination = genjutsu.origin.clone();
-                }
-
-                player.setFallDistance(0);
-                player.setVelocity(new Vector(0, 0, 0));
-                player.teleport(finalDestination);
-                world.spawnParticle(Particle.PORTAL, finalDestination.clone().add(0, 1, 0), 70, 0.7, 1.0, 0.7, 0.09);
-                player.playSound(finalDestination, org.bukkit.Sound.ENTITY_ENDERMAN_TELEPORT, 1.3f, 0.8f);
-
-                Bukkit.getScheduler().runTaskLater(AnimeAbilitiesPlugin.this, () -> cleanupGhostItems(ghostDrops), 40L);
-            }
-        };
-
-        activeSkyHolds.put(player.getUniqueId(), holdTask);
-        holdTask.runTaskTimer(this, 0L, 5L);
     }
 
     private void cleanupGhostItems(List<Item> ghostDrops) {
@@ -752,9 +998,10 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         activeAnchors.remove(uuid);
         activeGenjutsu.remove(uuid);
         boogieTargets.remove(uuid);
-        BukkitRunnable task = activeSkyHolds.remove(uuid);
-        if (task != null) {
-            task.cancel();
+        clearBalHalo(uuid);
+        BukkitRunnable barrage = activeBalBarrages.remove(uuid);
+        if (barrage != null) {
+            barrage.cancel();
         }
     }
 
