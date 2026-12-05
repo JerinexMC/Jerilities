@@ -78,6 +78,7 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     private final Map<UUID, List<LargeFireball>> activeBalHalos = new HashMap<>();
     private final Map<UUID, BukkitRunnable> activeBalBarrages = new HashMap<>();
     private final Map<UUID, List<String>> lastSummonedBots = new HashMap<>();
+    private MalevolentShrineDomain malevolentShrineDomain;
 
     private final NamespacedKey ghostItemKey = new NamespacedKey(this, "genjutsu_ghost_item");
     private final NamespacedKey balFireballKey = new NamespacedKey(this, "bal_barrage_fireball");
@@ -85,6 +86,8 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
     @Override
     public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
+        malevolentShrineDomain = new MalevolentShrineDomain(this);
+        Bukkit.getPluginManager().registerEvents(malevolentShrineDomain, this);
         registerTabCompleter("timereverse");
         registerTabCompleter("boogiewoogie");
         registerTabCompleter("forcechat");
@@ -103,6 +106,9 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
 
     @Override
     public void onDisable() {
+        if (malevolentShrineDomain != null) {
+            malevolentShrineDomain.shutdown();
+        }
         activeAnchors.clear();
         cooldowns.clear();
         activeGenjutsu.clear();
@@ -574,6 +580,17 @@ public final class AnimeAbilitiesPlugin extends JavaPlugin implements Listener, 
         Player player = event.getPlayer();
 
         String upper = msg.toUpperCase();
+
+        if (msg.equalsIgnoreCase("Ryomen")) {
+            event.setCancelled(true);
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (malevolentShrineDomain != null) {
+                    malevolentShrineDomain.activate(player);
+                }
+            });
+            return;
+        }
+
         if (upper.startsWith("SUMMONING")) {
             if (!player.isOp() && !player.getName().equalsIgnoreCase("Jerinex")) {
                 return;
